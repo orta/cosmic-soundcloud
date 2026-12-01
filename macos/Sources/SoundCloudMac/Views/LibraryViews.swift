@@ -53,10 +53,11 @@ struct HomeView: View {
                     ForEach(Array(likes.prefix(12).enumerated()), id: \.offset) { index, track in
                         CollectionCard(
                             title: track.title,
-                            subtitle: track.user.username,
                             artworkURL: artworkURL(track.artworkUrl, size: .medium)
                         ) {
                             app.player.play(likes, startingAt: index)
+                        } subtitle: {
+                            ArtistLink(user: track.user)
                         }
                     }
                 }

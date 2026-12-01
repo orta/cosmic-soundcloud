@@ -56,17 +56,42 @@ struct ArtworkView: View {
 }
 
 /// An album, playlist or track shown as artwork with a title underneath.
-/// Clicking plays it; hovering shows a play button.
-struct CollectionCard: View {
+/// Clicking the artwork or title plays it; hovering shows a play button. The subtitle sits
+/// outside the play button, so it can hold its own controls, such as an `ArtistLink`.
+struct CollectionCard<Subtitle: View>: View {
     let title: String
-    let subtitle: String
     let artworkURL: URL?
-    var isLoading = false
+    let isLoading: Bool
     let action: @MainActor () -> Void
+    let subtitle: Subtitle
 
     @State private var isHovering = false
 
+    init(
+        title: String,
+        artworkURL: URL?,
+        isLoading: Bool = false,
+        action: @escaping @MainActor () -> Void,
+        @ViewBuilder subtitle: () -> Subtitle
+    ) {
+        self.title = title
+        self.artworkURL = artworkURL
+        self.isLoading = isLoading
+        self.action = action
+        self.subtitle = subtitle()
+    }
+
     var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            playButton
+            subtitle
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private var playButton: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 6) {
                 ArtworkView(url: artworkURL, placeholder: "square.stack", cornerRadius: 8)
@@ -91,16 +116,26 @@ struct CollectionCard: View {
                     .font(.callout.weight(.medium))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .help("Play \(title)")
+    }
+}
+
+extension CollectionCard where Subtitle == Text {
+    init(
+        title: String,
+        subtitle: String,
+        artworkURL: URL?,
+        isLoading: Bool = false,
+        action: @escaping @MainActor () -> Void
+    ) {
+        self.init(title: title, artworkURL: artworkURL, isLoading: isLoading, action: action) {
+            Text(subtitle)
+        }
     }
 }
 
