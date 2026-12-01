@@ -49,9 +49,9 @@ build-release *args: (build-debug '--release' args)
 # Compiles release profile with vendored dependencies
 build-vendored *args: vendor-extract (build-release '--frozen --offline' args)
 
-# Runs a clippy check
+# Runs a clippy check (the app and the shared crates)
 check *args:
-    cargo clippy --all-features {{args}} -- -W clippy::pedantic
+    cargo clippy --workspace --all-features {{args}} -- -W clippy::pedantic
 
 # Runs a clippy check with JSON message format
 check-json: (check '--message-format=json')
@@ -59,6 +59,20 @@ check-json: (check '--message-format=json')
 # Run the application for testing purposes
 run *args:
     env RUST_BACKTRACE=full cargo run --release {{args}}
+
+# Build the macOS app into macos/build/ (options: --debug, --universal, --skip-core)
+mac *args:
+    macos/scripts/bundle.sh {{args}}
+
+# Build and open the macOS app
+mac-run: mac
+    open "macos/build/SoundCloud for Mac.app"
+
+# Test the shared Rust crates and the Swift <-> Rust bridge
+mac-test:
+    cargo test -p soundcloud-core -p soundcloud-ffi
+    macos/scripts/build-core.sh --debug
+    cd macos && swift test
 
 # Installs files
 install:

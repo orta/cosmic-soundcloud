@@ -3,14 +3,9 @@
 use cosmic::cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry};
 use serde::{Deserialize, Serialize};
 
-/// Repeat mode for audio playback
-#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-pub enum RepeatMode {
-    #[default]
-    None,
-    One,
-    All,
-}
+/// Repeat mode for audio playback, shared with the core (same variants, so stored configs
+/// keep loading).
+pub use soundcloud_core::playback::RepeatMode;
 
 /// A recently viewed artist for quick navigation
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

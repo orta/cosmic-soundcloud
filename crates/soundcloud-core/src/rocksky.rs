@@ -173,3 +173,29 @@ pub fn current_timestamp() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md5_matches_rfc_1321_test_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"),
+            "57edf4a22be3c955ac49da2e2107b67a"
+        );
+    }
+
+    #[test]
+    fn signature_sorts_params_and_appends_secret() {
+        let mut params = BTreeMap::new();
+        params.insert("method", "track.scrobble".to_string());
+        params.insert("api_key", "key".to_string());
+        assert_eq!(
+            compute_signature(&params, "secret"),
+            md5_hex(b"api_keykeymethodtrack.scrobblesecret")
+        );
+    }
+}

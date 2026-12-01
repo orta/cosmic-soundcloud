@@ -140,6 +140,28 @@ impl Track {
     pub fn drm_transcoding(&self) -> Option<&Transcoding> {
         self.transcodings().iter().find(|t| t.is_drm())
     }
+
+    /// Best FairPlay (`cbc-encrypted-hls`) transcoding, for players that can license it
+    /// (AVPlayer on macOS). Same preferences as `best_transcoding`, skipping adaptive presets.
+    pub fn fairplay_transcoding(&self) -> Option<&Transcoding> {
+        self.transcodings()
+            .iter()
+            .filter(|t| t.format.protocol == "cbc-encrypted-hls")
+            .filter(|t| !t.preset.as_deref().is_some_and(|p| p.starts_with("abr")))
+            .max_by_key(|t| (!t.snipped, t.quality_rank()))
+    }
+}
+
+/// A stream ready to hand to a player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stream {
+    /// Unencrypted HLS or progressive audio
+    Clear { url: String },
+    /// FairPlay-protected HLS. The player requests its key from
+    /// [`FAIRPLAY_LICENSE_URL`](super::FAIRPLAY_LICENSE_URL) with `license_token`.
+    FairPlay { url: String, license_token: String },
+    /// Only DRM this player can't use; the track has to be opened in a browser.
+    UnsupportedDrm,
 }
 
 /// A liked track item from the API
@@ -205,6 +227,9 @@ pub struct AlbumsResponse {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StreamUrlResponse {
     pub url: String,
+    /// Present for DRM-protected transcodings: authorises a license request for this stream
+    #[serde(default, rename = "licenseAuthToken")]
+    pub license_auth_token: Option<String>,
 }
 
 /// Response from the official API's `GET /tracks/{track_urn}/streams`.
@@ -290,5 +315,36 @@ mod tests {
         ]));
         assert!(track.best_transcoding().is_none());
         assert!(track.drm_transcoding().is_some_and(Transcoding::is_drm));
+    }
+
+    // Shape of "I Made It" (BEARTOOTH), a DRM-only label upload
+    #[test]
+    fn fairplay_picks_best_cbc_stream_and_skips_adaptive() {
+        let mut abr = transcoding("cbc-encrypted-hls", "abr_hq", "hq");
+        abr["format"]["mime_type"] = "audio/mpegurl".into();
+        let track = track_with(serde_json::json!([
+            transcoding("ctr-encrypted-hls", "aac_256k", "hq"),
+            abr,
+            transcoding("cbc-encrypted-hls", "aac_96k", "lq"),
+            transcoding("cbc-encrypted-hls", "aac_160k", "sq"),
+        ]));
+        let fairplay = track.fairplay_transcoding().unwrap();
+        assert_eq!(fairplay.format.protocol, "cbc-encrypted-hls");
+        assert_eq!(fairplay.preset.as_deref(), Some("aac_160k"));
+    }
+
+    #[test]
+    fn widevine_only_track_has_no_fairplay_stream() {
+        let track = track_with(serde_json::json!([transcoding("ctr-encrypted-hls", "aac_160k", "sq")]));
+        assert!(track.fairplay_transcoding().is_none());
+    }
+
+    #[test]
+    fn stream_response_keeps_the_license_token() {
+        let response: StreamUrlResponse =
+            serde_json::from_str(r#"{"url":"https://example.com/a.m3u8","licenseAuthToken":"abc"}"#).unwrap();
+        assert_eq!(response.license_auth_token.as_deref(), Some("abc"));
+        let clear: StreamUrlResponse = serde_json::from_str(r#"{"url":"https://example.com/a.m3u8"}"#).unwrap();
+        assert_eq!(clear.license_auth_token, None);
     }
 }

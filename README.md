@@ -1,6 +1,6 @@
 #  SoundCloud for COSMIC
 
-A native SoundCloud client for the COSMIC desktop environment.
+A native SoundCloud client for the COSMIC desktop environment, with a SwiftUI sibling for macOS. Both apps share one Rust core for the SoundCloud API, audio playback and scrobbling.
 
 ## Features
 
@@ -25,6 +25,26 @@ flatpak install cosmic-soundcloud com.github.orta.cosmic-soundcloud
 ```
 
 Or grab a `.deb` from the [Releases](https://github.com/orta/cosmic-soundcloud/releases).
+
+### macOS
+
+There's no prebuilt download yet. To build "SoundCloud for Mac" from source you need Xcode and Rust 1.88 or newer:
+
+```bash
+macos/scripts/bundle.sh
+open "macos/build/SoundCloud for Mac.app"
+```
+
+See [macos/README.md](macos/README.md) for details.
+
+## Code Layout
+
+| Path | What it is |
+| --- | --- |
+| [`crates/soundcloud-core`](crates/soundcloud-core) | Shared Rust: SoundCloud API client, audio engine, play queue and controller, Rocksky scrobbling |
+| [`src/`](src) | The COSMIC app (libcosmic UI, config, keyring) |
+| [`crates/soundcloud-ffi`](crates/soundcloud-ffi) | [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings that expose the core to Swift |
+| [`macos/`](macos) | The SwiftUI app for macOS |
 
 ## Installation
 
@@ -60,14 +80,14 @@ The app uses a background audio player thread that receives commands via async c
 
 1. Stream URL Resolution: When you play a track, the app requests stream URLs from SoundCloud's API. Tracks have multiple "transcodings" (stream formats). Since SoundCloud dropped MP3 and Opus at the end of 2025, these are normally AAC over HLS (`aac_160k`, `aac_96k`, plus `aac_256k` for Go+). The app picks the best unencrypted one: full track over preview, then higher quality, then HLS over progressive.
 
-2. Audio Player: The [`AudioPlayer`](src/audio/player.rs) runs in a dedicated thread using [rodio][rodio] for audio output. It communicates with the main app via `AudioCommand` and `AudioEvent` message channels.
+2. Audio Player: The [`AudioPlayer`](crates/soundcloud-core/src/audio/player.rs) runs in a dedicated thread using [rodio][rodio] for audio output. It communicates with the app via `AudioCommand` and `AudioEvent` message channels. On macOS, the [`PlaybackController`](crates/soundcloud-core/src/playback.rs) sits in front of it and handles the queue, preloading and scrobbling.
 
 3. Stream Types:
 
    - HLS streams: The app downloads every segment of the `.m3u8` playlist (AAC in fragmented MP4), joins them in memory, then decodes and plays the result
    - Progressive streams: Direct files streamed using [`stream-download`][stream-download] for buffered playback (SoundCloud rarely serves these now)
 
-4. **DRM Handling**: Some tracks, often label uploads, are only offered as DRM-protected HLS: `cbc-encrypted-hls` (FairPlay) or `ctr-encrypted-hls` (Widevine/PlayReady). For those the app first asks the official API (`api.soundcloud.com/tracks/{urn}/streams`) for an unencrypted AAC stream. If that isn't available, it opens the track in your browser, since DRM needs a browser's licensed decryption module.
+4. **DRM Handling**: Some tracks, often label uploads, are only offered as DRM-protected HLS: `cbc-encrypted-hls` (FairPlay) or `ctr-encrypted-hls` (Widevine/PlayReady). For those the app first asks the official API (`api.soundcloud.com/tracks/{urn}/streams`) for an unencrypted AAC stream. If that isn't available, it opens the track in your browser, since DRM needs a browser's licensed decryption module. The macOS app plays these tracks itself, because macOS has FairPlay built in: it licenses the `cbc-encrypted-hls` stream through AVFoundation, as Safari does (see [macos/README.md](macos/README.md)).
 
 [rodio]: https://github.com/RustAudio/rodio
 [stream-download]: https://github.com/aschey/stream-download-rs

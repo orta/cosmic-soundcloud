@@ -1,0 +1,26 @@
+[package]
+name = "soundcloud-core"
+version = "0.5.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "SoundCloud API client, audio engine and playback queue shared by the COSMIC and macOS apps"
+publish = false
+
+[dependencies]
+tokio = { version = "1.48.0", features = ["full"] }
+
+# SoundCloud API
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+urlencoding = "2.1.3"
+
+# Audio playback (on Linux requires libasound2-dev: sudo apt install libasound2-dev)
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
+stream-download = { version = "0.8", features = ["reqwest-rustls"] }
+
+# HLS streaming
+m3u8-rs = "6"
+
+# Cache directory
+dirs = "6"

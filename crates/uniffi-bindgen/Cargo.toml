@@ -1,0 +1,13 @@
+[package]
+name = "uniffi-bindgen"
+version = "0.5.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "Generates the Swift bindings for soundcloud-ffi (used by macos/scripts/build-core.sh)"
+publish = false
+
+# Kept out of soundcloud-ffi so the bindgen CLI's dependencies don't end up in the
+# static library linked into the app.
+[dependencies]
+# Must match the version used by crates/soundcloud-ffi
+uniffi = { version = "0.32", features = ["cli"] }

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-pub mod cache;
-mod hls;
-mod player;
+//! Linux desktop integration for playback. The audio engine itself lives in
+//! `soundcloud_core::audio`, shared with the macOS app.
+
 pub mod system_volume;
 mod webview_player;
 
-pub use player::{AudioCommand, AudioEvent, AudioPlayer};
 pub use webview_player::open_in_browser;

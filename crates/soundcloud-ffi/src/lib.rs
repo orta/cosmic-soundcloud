@@ -1,0 +1,672 @@
+// SPDX-License-Identifier: MPL-2.0
+
+//! UniFFI bindings exposing `soundcloud-core` to Swift.
+//!
+//! The records here mirror the core types field-for-field so that `soundcloud-core` itself
+//! needs no FFI dependency. Swift sees them as plain value types (`Track`, `User`, ...),
+//! [`SoundCloudClient`] as a class with `async throws` methods, and [`PlaybackController`]
+//! as a class that reports back through the [`PlayerObserver`] protocol.
+//!
+//! Everything asynchronous runs on one shared Tokio runtime (reqwest needs a Tokio reactor);
+//! Swift awaits the results from its own executor.
+
+// The consumers are Swift: errors are documented once on `CoreError`, and `#[must_use]`
+// doesn't cross the FFI boundary.
+#![allow(clippy::missing_errors_doc, clippy::must_use_candidate)]
+
+use soundcloud_core as sc;
+use std::fmt;
+use std::future::Future;
+use std::sync::{Arc, LazyLock};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+uniffi::setup_scaffolding!();
+
+static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("soundcloud-core")
+        .enable_all()
+        .build()
+        .expect("failed to start the Tokio runtime")
+});
+
+/// Run `future` on the shared runtime. The returned future can be awaited from any executor.
+async fn on_runtime<T: Send + 'static>(
+    future: impl Future<Output = Result<T, CoreError>> + Send + 'static,
+) -> Result<T, CoreError> {
+    RUNTIME
+        .spawn(future)
+        .await
+        .map_err(|e| CoreError::Internal { message: e.to_string() })?
+}
+
+// === Errors ===
+
+/// Exporting `Display` gives the Swift enum a `description`; together with the conformance
+/// in macos/Sources/SoundCloudCore/CoreError+Description.swift, `localizedDescription`
+/// shows these messages.
+#[derive(Debug, uniffi::Error)]
+#[uniffi::export(Display)]
+pub enum CoreError {
+    /// The OAuth token was rejected or has expired
+    Unauthorized,
+    NotFound,
+    /// The request didn't complete (offline, timeout, server error)
+    Network { message: String },
+    /// SoundCloud answered with something we couldn't parse
+    Decode { message: String },
+    /// The track has no playable stream
+    NoStream,
+    Internal { message: String },
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => write!(f, "SoundCloud rejected the token. It may have expired."),
+            Self::NotFound => write!(f, "Not found on SoundCloud."),
+            Self::Network { message } => write!(f, "Couldn't reach SoundCloud: {message}"),
+            Self::Decode { message } => write!(f, "Unexpected response from SoundCloud: {message}"),
+            Self::NoStream => write!(f, "This track has no playable stream."),
+            Self::Internal { message } => write!(f, "Internal error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+impl From<sc::api::ApiError> for CoreError {
+    fn from(error: sc::api::ApiError) -> Self {
+        use sc::api::ApiError;
+        match error {
+            ApiError::Http(e) if e.is_decode() => Self::Decode { message: e.to_string() },
+            ApiError::Http(e) => Self::Network { message: e.to_string() },
+            ApiError::Json(message) => Self::Decode { message },
+            ApiError::NoStreamUrl => Self::NoStream,
+            ApiError::Unauthorized => Self::Unauthorized,
+            ApiError::NotFound => Self::NotFound,
+        }
+    }
+}
+
+// === Records ===
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TrackUser {
+    pub id: u64,
+    pub username: String,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TranscodingFormat {
+    pub protocol: String,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Transcoding {
+    pub url: String,
+    pub format: TranscodingFormat,
+    /// "hq" (Go+ only), "sq" or "lq"
+    pub quality: Option<String>,
+    /// e.g. "aac_160k"
+    pub preset: Option<String>,
+    /// Only a 30 second preview
+    pub snipped: bool,
+}
+
+/// A SoundCloud track.
+///
+/// `transcodings` and `track_authorization` are only needed to stream it: pass tracks back
+/// to [`PlaybackController::play_queue`] as you received them.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Track {
+    pub id: u64,
+    pub title: String,
+    pub user: TrackUser,
+    pub artwork_url: Option<String>,
+    pub duration_ms: u64,
+    pub permalink_url: Option<String>,
+    pub playback_count: u64,
+    pub likes_count: u64,
+    pub transcodings: Vec<Transcoding>,
+    pub track_authorization: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct User {
+    pub id: u64,
+    pub username: String,
+    pub avatar_url: Option<String>,
+    pub followers_count: u32,
+    pub followings_count: u32,
+    pub track_count: u32,
+    pub playlist_count: u32,
+    pub permalink_url: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Album {
+    pub id: u64,
+    pub title: String,
+    pub artwork_url: Option<String>,
+    pub track_count: u32,
+    /// e.g. "2024-01-15"
+    pub release_date: Option<String>,
+    pub release_year: Option<u32>,
+    pub user: TrackUser,
+    pub permalink_url: Option<String>,
+    /// "album", "ep", "single", "compilation", ...
+    pub set_type: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct Playlist {
+    pub id: u64,
+    pub title: String,
+    pub artwork_url: Option<String>,
+    pub track_count: u32,
+    pub likes_count: u64,
+    pub user: TrackUser,
+    pub permalink_url: Option<String>,
+}
+
+/// One page of tracks. Pass `next_href` back to fetch the next page; `None` means no more.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TrackPage {
+    pub tracks: Vec<Track>,
+    pub next_href: Option<String>,
+}
+
+/// One page of users. Pass `next_href` back to fetch the next page; `None` means no more.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct UserPage {
+    pub users: Vec<User>,
+    pub next_href: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct RockskyCredentials {
+    pub api_key: String,
+    pub shared_secret: String,
+    pub session_key: String,
+}
+
+// === Conversions ===
+
+impl From<sc::api::TrackUser> for TrackUser {
+    fn from(u: sc::api::TrackUser) -> Self {
+        Self { id: u.id, username: u.username, avatar_url: u.avatar_url }
+    }
+}
+
+impl From<TrackUser> for sc::api::TrackUser {
+    fn from(u: TrackUser) -> Self {
+        Self { id: u.id, username: u.username, avatar_url: u.avatar_url }
+    }
+}
+
+impl From<sc::api::Transcoding> for Transcoding {
+    fn from(t: sc::api::Transcoding) -> Self {
+        Self {
+            url: t.url,
+            format: TranscodingFormat { protocol: t.format.protocol, mime_type: t.format.mime_type },
+            quality: t.quality,
+            preset: t.preset,
+            snipped: t.snipped,
+        }
+    }
+}
+
+impl From<Transcoding> for sc::api::Transcoding {
+    fn from(t: Transcoding) -> Self {
+        Self {
+            url: t.url,
+            format: sc::api::TranscodingFormat { protocol: t.format.protocol, mime_type: t.format.mime_type },
+            quality: t.quality,
+            preset: t.preset,
+            snipped: t.snipped,
+        }
+    }
+}
+
+impl From<sc::api::Track> for Track {
+    fn from(t: sc::api::Track) -> Self {
+        Self {
+            id: t.id,
+            title: t.title,
+            user: t.user.into(),
+            artwork_url: t.artwork_url,
+            duration_ms: t.duration,
+            permalink_url: t.permalink_url,
+            playback_count: t.playback_count,
+            likes_count: t.likes_count,
+            transcodings: t
+                .media
+                .map(|m| m.transcodings.into_iter().map(Into::into).collect())
+                .unwrap_or_default(),
+            track_authorization: t.track_authorization,
+        }
+    }
+}
+
+impl From<Track> for sc::api::Track {
+    fn from(t: Track) -> Self {
+        Self {
+            id: t.id,
+            title: t.title,
+            user: t.user.into(),
+            artwork_url: t.artwork_url,
+            duration: t.duration_ms,
+            media: (!t.transcodings.is_empty()).then(|| sc::api::Media {
+                transcodings: t.transcodings.into_iter().map(Into::into).collect(),
+            }),
+            permalink_url: t.permalink_url,
+            playback_count: t.playback_count,
+            likes_count: t.likes_count,
+            track_authorization: t.track_authorization,
+        }
+    }
+}
+
+impl From<sc::api::User> for User {
+    fn from(u: sc::api::User) -> Self {
+        Self {
+            id: u.id,
+            username: u.username,
+            avatar_url: u.avatar_url,
+            followers_count: u.followers_count,
+            followings_count: u.followings_count,
+            track_count: u.track_count,
+            playlist_count: u.playlist_count,
+            permalink_url: u.permalink_url,
+        }
+    }
+}
+
+impl From<sc::api::Album> for Album {
+    fn from(a: sc::api::Album) -> Self {
+        Self {
+            release_year: sc::albums::extract_year(a.release_date.as_deref()),
+            id: a.id,
+            title: a.title,
+            artwork_url: a.artwork_url,
+            track_count: a.track_count,
+            release_date: a.release_date,
+            user: a.user.into(),
+            permalink_url: a.permalink_url,
+            set_type: a.set_type,
+        }
+    }
+}
+
+impl From<sc::api::Playlist> for Playlist {
+    fn from(p: sc::api::Playlist) -> Self {
+        Self {
+            id: p.id,
+            title: p.title,
+            artwork_url: p.artwork_url,
+            track_count: p.track_count,
+            likes_count: p.likes_count,
+            user: p.user.into(),
+            permalink_url: p.permalink_url,
+        }
+    }
+}
+
+impl From<RockskyCredentials> for sc::playback::RockskyCredentials {
+    fn from(c: RockskyCredentials) -> Self {
+        Self { api_key: c.api_key, shared_secret: c.shared_secret, session_key: c.session_key }
+    }
+}
+
+fn into_vec<T, U: From<T>>(items: Vec<T>) -> Vec<U> {
+    items.into_iter().map(Into::into).collect()
+}
+
+fn track_page((tracks, next_href): (Vec<sc::api::Track>, Option<String>)) -> TrackPage {
+    TrackPage { tracks: into_vec(tracks), next_href }
+}
+
+// === SoundCloud API ===
+
+/// SoundCloud api-v2 client, authenticated with the OAuth token from a signed-in browser
+/// session.
+#[derive(uniffi::Object)]
+pub struct SoundCloudClient {
+    inner: sc::api::SoundCloudClient,
+}
+
+#[uniffi::export]
+impl SoundCloudClient {
+    /// `oauth_token` may include the leading "OAuth " from the Authorization header.
+    #[uniffi::constructor]
+    pub fn new(oauth_token: String) -> Arc<Self> {
+        Arc::new(Self { inner: sc::api::SoundCloudClient::new(oauth_token) })
+    }
+
+    /// The signed-in user. Use this to check that a token works.
+    pub async fn me(&self) -> Result<User, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(client.get_me().await?.into()) }).await
+    }
+
+    pub async fn likes(&self, user_id: u64, next_href: Option<String>) -> Result<TrackPage, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(track_page(client.get_user_likes(user_id, next_href.as_deref()).await?)) })
+            .await
+    }
+
+    pub async fn like_track(&self, track_id: u64) -> Result<(), CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(client.like_track(track_id).await?) }).await
+    }
+
+    pub async fn unlike_track(&self, track_id: u64) -> Result<(), CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(client.unlike_track(track_id).await?) }).await
+    }
+
+    /// The signed-in user's listening history.
+    pub async fn history(&self, next_href: Option<String>) -> Result<TrackPage, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(track_page(client.get_history(next_href.as_deref()).await?)) }).await
+    }
+
+    pub async fn user(&self, user_id: u64) -> Result<User, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(client.get_user(user_id).await?.into()) }).await
+    }
+
+    /// A user's albums, EPs and singles, with duplicate releases removed.
+    pub async fn user_albums(&self, user_id: u64) -> Result<Vec<Album>, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move {
+            let albums = client.get_user_albums(user_id).await?;
+            Ok(into_vec(sc::albums::dedup_albums(albums)))
+        })
+        .await
+    }
+
+    pub async fn user_tracks(&self, user_id: u64, next_href: Option<String>) -> Result<TrackPage, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(track_page(client.get_user_tracks(user_id, next_href.as_deref()).await?)) })
+            .await
+    }
+
+    /// Full details for these track IDs (order not guaranteed).
+    pub async fn tracks(&self, ids: Vec<u64>) -> Result<Vec<Track>, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(into_vec(client.get_tracks_by_ids(&ids).await?)) }).await
+    }
+
+    /// Every track in a playlist or album, in order.
+    pub async fn playlist_tracks(&self, playlist_id: u64) -> Result<Vec<Track>, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(into_vec(client.get_playlist_tracks(playlist_id).await?)) }).await
+    }
+
+    pub async fn search_users(&self, query: String, next_href: Option<String>) -> Result<UserPage, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move {
+            let (users, next_href) = client.search_users(&query, next_href.as_deref()).await?;
+            Ok(UserPage { users: into_vec(users), next_href })
+        })
+        .await
+    }
+
+    /// Curated playlists from SoundCloud's discovery page.
+    pub async fn recommendations(&self) -> Result<Vec<Playlist>, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(into_vec(client.get_recommendations().await?)) }).await
+    }
+}
+
+// === Playback ===
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RepeatMode {
+    Off,
+    /// Replay the current track when it ends
+    One,
+    /// Go back to the start of the queue after the last track
+    All,
+}
+
+impl From<RepeatMode> for sc::playback::RepeatMode {
+    fn from(mode: RepeatMode) -> Self {
+        match mode {
+            RepeatMode::Off => Self::None,
+            RepeatMode::One => Self::One,
+            RepeatMode::All => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PlaybackStatus {
+    Stopped,
+    Playing,
+    Paused,
+    Buffering,
+}
+
+impl From<sc::playback::PlaybackStatus> for PlaybackStatus {
+    fn from(status: sc::playback::PlaybackStatus) -> Self {
+        use sc::playback::PlaybackStatus as S;
+        match status {
+            S::Stopped => Self::Stopped,
+            S::Playing => Self::Playing,
+            S::Paused => Self::Paused,
+            S::Buffering => Self::Buffering,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum PlayerEvent {
+    /// The queue was replaced. `index` is the current track (`None` once the queue is cleared).
+    QueueChanged { tracks: Vec<Track>, index: Option<u32> },
+    /// A different track in the current queue became current.
+    IndexChanged { index: u32 },
+    Status { status: PlaybackStatus },
+    /// Elapsed seconds in the current track.
+    Position { seconds: f32 },
+    /// No unencrypted stream exists; `track_url` is the SoundCloud page to open instead.
+    DrmProtected { track_url: String },
+    /// The current track couldn't be played; playback has stopped.
+    Error { message: String },
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn to_u32(index: usize) -> u32 {
+    index as u32
+}
+
+impl From<sc::playback::PlayerEvent> for PlayerEvent {
+    fn from(event: sc::playback::PlayerEvent) -> Self {
+        use sc::playback::PlayerEvent as E;
+        match event {
+            E::QueueChanged { tracks, index } => {
+                Self::QueueChanged { tracks: into_vec(tracks), index: index.map(to_u32) }
+            }
+            E::IndexChanged(index) => Self::IndexChanged { index: to_u32(index) },
+            E::Status(status) => Self::Status { status: status.into() },
+            E::Position(seconds) => Self::Position { seconds },
+            E::DrmProtected { track_url } => Self::DrmProtected { track_url },
+            E::Error(message) => Self::Error { message },
+        }
+    }
+}
+
+/// Receives playback updates. Called on a background thread: hop to the main thread before
+/// touching UI state.
+#[uniffi::export(callback_interface)]
+pub trait PlayerObserver: Send + Sync {
+    fn on_event(&self, event: PlayerEvent);
+}
+
+/// The platform audio player the controller drives (AVPlayer on macOS).
+///
+/// Methods are called on a background thread and must return quickly; hop to the main
+/// thread for AVFoundation work. Report what happens with [`PlaybackController::report`].
+#[uniffi::export(callback_interface)]
+pub trait AudioOutput: Send + Sync {
+    /// Start playing `url`, replacing whatever was playing. `license_token` is set for a
+    /// FairPlay stream: license it at [`fairplay_license_url`] with that token.
+    fn play(&self, url: String, license_token: Option<String>);
+    fn pause(&self);
+    fn resume(&self);
+    fn stop(&self);
+    /// 0.0 to 1.0
+    fn set_volume(&self, volume: f32);
+}
+
+/// What an [`AudioOutput`] is doing.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum AudioOutputEvent {
+    Playing,
+    Paused,
+    Stopped,
+    /// Waiting for data before it can play
+    Buffering,
+    /// Reached the end of the track
+    Finished,
+    /// Elapsed seconds, every half second or so while playing
+    Position { seconds: f32 },
+    /// The track can't be played
+    Failed { message: String },
+}
+
+impl From<AudioOutputEvent> for sc::audio::AudioEvent {
+    fn from(event: AudioOutputEvent) -> Self {
+        match event {
+            AudioOutputEvent::Playing => Self::Playing,
+            AudioOutputEvent::Paused => Self::Paused,
+            AudioOutputEvent::Stopped => Self::Stopped,
+            AudioOutputEvent::Buffering => Self::Buffering(true),
+            AudioOutputEvent::Finished => Self::Finished,
+            AudioOutputEvent::Position { seconds } => Self::Position(seconds),
+            AudioOutputEvent::Failed { message } => Self::Error(message),
+        }
+    }
+}
+
+/// SoundCloud's FairPlay license server: `GET` for the application certificate, and
+/// `POST ?license_token=<token>` with `spc=<base64 SPC>&assetId=<skd:// host>` for the key,
+/// which comes back base64-encoded.
+#[uniffi::export]
+pub fn fairplay_license_url() -> String {
+    sc::api::FAIRPLAY_LICENSE_URL.to_string()
+}
+
+/// Plays a queue of tracks. Every method returns immediately; results arrive as
+/// [`PlayerEvent`]s. Playback stops when this object is released.
+#[derive(uniffi::Object)]
+pub struct PlaybackController {
+    inner: sc::playback::PlaybackController,
+    output_events: mpsc::Sender<sc::audio::AudioEvent>,
+}
+
+#[uniffi::export]
+impl PlaybackController {
+    /// Play through `output`, which can license FairPlay streams.
+    #[uniffi::constructor]
+    pub fn new(observer: Box<dyn PlayerObserver>, output: Box<dyn AudioOutput>) -> Arc<Self> {
+        let (commands, mut command_rx) = mpsc::channel::<sc::audio::AudioCommand>(32);
+        let (output_events, events) = mpsc::channel(256);
+
+        // Hand the controller's audio commands to the platform player
+        RUNTIME.spawn(async move {
+            use sc::audio::AudioCommand;
+            while let Some(command) = command_rx.recv().await {
+                match command {
+                    AudioCommand::Play { stream_url, license_token, .. } => output.play(stream_url, license_token),
+                    AudioCommand::Pause => output.pause(),
+                    AudioCommand::Resume => output.resume(),
+                    AudioCommand::Stop => output.stop(),
+                    AudioCommand::SetVolume(volume) => output.set_volume(volume),
+                    // Not sent: the backend says it can't preload
+                    AudioCommand::Preload { .. } => {}
+                }
+            }
+        });
+
+        let backend = sc::playback::AudioBackend { commands, events, fairplay: true, preload: false };
+        let inner = sc::playback::PlaybackController::spawn(RUNTIME.handle(), backend, move |event| {
+            observer.on_event(event.into());
+        });
+        Arc::new(Self { inner, output_events })
+    }
+
+    /// Tell the controller what the [`AudioOutput`] is doing. Safe from any thread.
+    pub fn report(&self, event: AudioOutputEvent) {
+        use mpsc::error::TrySendError;
+        match self.output_events.try_send(event.into()) {
+            Ok(()) | Err(TrySendError::Closed(_)) => {}
+            // Position ticks are disposable; anything else must arrive, in order. (Callers
+            // are Swift threads, outside the runtime, so blocking briefly is allowed.)
+            Err(TrySendError::Full(sc::audio::AudioEvent::Position(_))) => {}
+            Err(TrySendError::Full(event)) => {
+                let _ = self.output_events.blocking_send(event);
+            }
+        }
+    }
+
+    /// The client used to resolve streams; pass `None` when signing out.
+    pub fn set_client(&self, client: Option<Arc<SoundCloudClient>>) {
+        self.inner.set_client(client.map(|c| c.inner.clone()));
+    }
+
+    /// Scrobble each track that starts playing; `None` turns scrobbling off.
+    pub fn set_scrobbler(&self, credentials: Option<RockskyCredentials>) {
+        self.inner.set_scrobbler(credentials.map(Into::into));
+    }
+
+    /// Replace the queue with `tracks` and play `tracks[index]`.
+    pub fn play_queue(&self, tracks: Vec<Track>, index: u32) {
+        self.inner.play_queue(into_vec(tracks), index as usize);
+    }
+
+    /// Play another track in the current queue.
+    pub fn play_index(&self, index: u32) {
+        self.inner.play_index(index as usize);
+    }
+
+    pub fn toggle_play_pause(&self) {
+        self.inner.toggle_play_pause();
+    }
+
+    pub fn play(&self) {
+        self.inner.play();
+    }
+
+    pub fn pause(&self) {
+        self.inner.pause();
+    }
+
+    pub fn next(&self) {
+        self.inner.next();
+    }
+
+    pub fn previous(&self) {
+        self.inner.previous();
+    }
+
+    /// Stop, clear the queue and drop preloaded audio (on sign-out).
+    pub fn reset(&self) {
+        self.inner.reset();
+    }
+
+    /// 0.0 to 1.0
+    pub fn set_volume(&self, volume: f32) {
+        self.inner.set_volume(volume);
+    }
+
+    pub fn set_repeat_mode(&self, mode: RepeatMode) {
+        self.inner.set_repeat_mode(mode.into());
+    }
+}

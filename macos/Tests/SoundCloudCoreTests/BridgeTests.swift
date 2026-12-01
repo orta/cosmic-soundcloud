@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import Foundation
+import SoundCloudCore
+import SoundCloudPlayback
+import Testing
+
+/// Collects events from the Rust playback controller (delivered on a Rust thread).
+private final class RecordingObserver: PlayerObserver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [PlayerEvent] = []
+
+    var events: [PlayerEvent] { lock.withLock { recorded } }
+
+    func onEvent(event: PlayerEvent) {
+        lock.withLock { recorded.append(event) }
+    }
+
+    /// Wait (up to `timeout`) until `condition` holds for the events so far.
+    func wait(timeout: Duration = .seconds(5), until condition: @Sendable ([PlayerEvent]) -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if condition(events) { return true }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return condition(events)
+    }
+}
+
+/// An audio output that only records what it was asked to do.
+private final class RecordingOutput: AudioOutput, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    var calls: [String] { lock.withLock { recorded } }
+
+    func play(url: String, licenseToken: String?) { record("play") }
+    func pause() { record("pause") }
+    func resume() { record("resume") }
+    func stop() { record("stop") }
+    func setVolume(volume: Float) { record("volume \(volume)") }
+
+    private func record(_ call: String) { lock.withLock { recorded.append(call) } }
+}
+
+private func makeTrack(id: UInt64) -> Track {
+    Track(
+        id: id,
+        title: "Test Track \(id)",
+        user: TrackUser(id: 1, username: "Tester", avatarUrl: nil),
+        artworkUrl: nil,
+        durationMs: 60_000,
+        permalinkUrl: nil,
+        playbackCount: 0,
+        likesCount: 0,
+        transcodings: [],
+        trackAuthorization: nil
+    )
+}
+
+@Test func controllerReportsQueueAndFailureThroughObserver() async {
+    let observer = RecordingObserver()
+    let output = RecordingOutput()
+    let controller = PlaybackController(observer: observer, output: output)
+
+    // No client is set, so resolving the stream fails without touching the network
+    controller.playQueue(tracks: [makeTrack(id: 1), makeTrack(id: 2)], index: 1)
+
+    let finished = await observer.wait { events in
+        events.contains { if case .error = $0 { true } else { false } }
+    }
+    #expect(finished, "no error event arrived; events: \(observer.events)")
+
+    let events = observer.events
+    #expect(events.first == .queueChanged(tracks: [makeTrack(id: 1), makeTrack(id: 2)], index: 1))
+    #expect(events.contains(.status(status: .buffering)))
+    #expect(events.contains(.error(message: "Not signed in to SoundCloud")))
+    let lastStatus = events.last { if case .status = $0 { true } else { false } }
+    #expect(lastStatus == .status(status: .stopped))
+    // The controller set the output's volume, and never asked it to play
+    #expect(output.calls == ["volume 1.0"])
+}
+
+@Test func outputReportsDriveTheControllerState() async {
+    let observer = RecordingObserver()
+    let controller = PlaybackController(observer: observer, output: RecordingOutput())
+
+    controller.report(event: .playing)
+    controller.report(event: .position(seconds: 12.5))
+    controller.report(event: .paused)
+
+    let arrived = await observer.wait { $0.contains(.status(status: .paused)) }
+    #expect(arrived, "events: \(observer.events)")
+    #expect(observer.events == [.status(status: .playing), .position(seconds: 12.5), .status(status: .paused)])
+}
+
+@Test func coreErrorUsesRustMessages() {
+    #expect(CoreError.Unauthorized.localizedDescription == "SoundCloud rejected the token. It may have expired.")
+    #expect(CoreError.Network(message: "offline").localizedDescription == "Couldn't reach SoundCloud: offline")
+}
+
+/// Hits the real API, so it only runs when SOUNDCLOUD_NETWORK_TESTS is set.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["SOUNDCLOUD_NETWORK_TESTS"] != nil))
+func invalidTokenIsRejectedAsUnauthorized() async {
+    let client = SoundCloudClient(oauthToken: "not-a-real-token")
+    await #expect(throws: CoreError.Unauthorized) {
+        _ = try await client.me()
+    }
+}
+
+/// Real playback through the controller, AVPlayer and (for DRM-only tracks) FairPlay, at
+/// volume 0. Needs SOUNDCLOUD_TOKEN (an OAuth token) and SOUNDCLOUD_TRACK_IDS (comma-separated).
+@MainActor
+@Test(.enabled(if: ProcessInfo.processInfo.environment["SOUNDCLOUD_TOKEN"] != nil
+    && ProcessInfo.processInfo.environment["SOUNDCLOUD_TRACK_IDS"] != nil))
+func playsRealTracksThroughAVPlayer() async throws {
+    let environment = ProcessInfo.processInfo.environment
+    let client = SoundCloudClient(oauthToken: environment["SOUNDCLOUD_TOKEN"]!)
+    let ids = environment["SOUNDCLOUD_TRACK_IDS"]!.split(separator: ",").compactMap { UInt64($0) }
+    let tracks = try await client.tracks(ids: ids)
+    #expect(tracks.count == ids.count)
+
+    for track in tracks {
+        let engine = AVPlaybackEngine()
+        let observer = RecordingObserver()
+        let controller = PlaybackController(observer: observer, output: AudioOutputBridge(engine: engine))
+        engine.report = { [weak controller] event in controller?.report(event: event) }
+        controller.setVolume(volume: 0)
+        controller.setClient(client: client)
+        controller.playQueue(tracks: [track], index: 0)
+
+        let played = await observer.wait(timeout: .seconds(30)) { events in
+            events.contains { if case let .position(seconds) = $0 { seconds >= 3 } else { false } }
+        }
+        let protocols = Set(track.transcodings.map(\.format.protocol)).sorted()
+        #expect(played, "'\(track.title)' \(protocols) didn't play; events: \(observer.events.filter { if case .queueChanged = $0 { false } else { true } })")
+        #expect(observer.events.contains(.status(status: .playing)))
+        controller.reset()
+    }
+}

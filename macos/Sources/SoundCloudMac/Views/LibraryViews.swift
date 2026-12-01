@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import SoundCloudCore
+import SwiftUI
+
+struct HomeView: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                if let me = app.me {
+                    HStack(spacing: 16) {
+                        ArtworkView(url: artworkURL(me.avatarUrl, size: .medium), placeholder: "person.fill", circular: true)
+                            .frame(width: 72, height: 72)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Welcome, \(me.username)!")
+                                .font(.largeTitle.bold())
+                            if let profile = me.permalinkUrl.flatMap(URL.init(string:)) {
+                                Link("View your profile on SoundCloud", destination: profile)
+                                    .font(.callout)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        StatTile(value: me.trackCount, label: "Tracks")
+                        StatTile(value: me.playlistCount, label: "Playlists")
+                        StatTile(value: me.followersCount, label: "Followers")
+                        StatTile(value: me.followingsCount, label: "Following")
+                    }
+                }
+
+                recentlyLiked
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .navigationTitle("Home")
+    }
+
+    @ViewBuilder private var recentlyLiked: some View {
+        let likes = app.likes.items
+        if !likes.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Recently Liked").font(.title2.bold())
+                    Spacer()
+                    Button("Show All") { app.selection = .likes }
+                        .buttonStyle(.link)
+                }
+                CardGrid {
+                    ForEach(Array(likes.prefix(12).enumerated()), id: \.offset) { index, track in
+                        CollectionCard(
+                            title: track.title,
+                            subtitle: track.user.username,
+                            artworkURL: artworkURL(track.artworkUrl, size: .medium)
+                        ) {
+                            app.player.play(likes, startingAt: index)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct LikesView: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        FeedTrackTable(
+            feed: app.likes,
+            emptyTitle: "No Likes Yet",
+            emptySymbol: "heart",
+            emptyMessage: "Tracks you like on SoundCloud appear here."
+        )
+        .navigationTitle("Likes")
+    }
+}
+
+struct HistoryView: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        FeedTrackTable(
+            feed: app.history,
+            emptyTitle: "No Listening History",
+            emptySymbol: "clock",
+            emptyMessage: "Tracks you play on SoundCloud appear here."
+        )
+        .navigationTitle("History")
+    }
+}
+
+struct RecommendationsView: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let feed = app.recommendations
+        Group {
+            if !feed.items.isEmpty {
+                ScrollView {
+                    CardGrid {
+                        ForEach(feed.items) { playlist in
+                            CollectionCard(
+                                title: playlist.title,
+                                subtitle: "\(playlist.trackCount) tracks · \(playlist.user.username)",
+                                artworkURL: artworkURL(playlist.artworkUrl, size: .medium),
+                                isLoading: app.loadingCollectionID == playlist.id
+                            ) {
+                                app.playCollection(id: playlist.id)
+                            }
+                        }
+                    }
+                    .padding(24)
+                }
+            } else if !feed.hasLoaded || feed.isLoading {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = feed.errorMessage {
+                LoadErrorView(message: error) { Task { await feed.reload() } }
+            } else {
+                ContentUnavailableView(
+                    "No Recommendations",
+                    systemImage: "sparkles",
+                    description: Text("SoundCloud didn't suggest any playlists.")
+                )
+            }
+        }
+        .navigationTitle("Recommendations")
+        .task { await feed.loadIfNeeded() }
+    }
+}
+
+struct SearchView: View {
+    @Environment(AppModel.self) private var app
+    @FocusState private var fieldFocused: Bool
+
+    var body: some View {
+        @Bindable var search = app.search
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search for artists", text: $search.query)
+                    .textFieldStyle(.plain)
+                    .font(.title3)
+                    .focused($fieldFocused)
+                    .onSubmit(app.submitSearch)
+                if !search.query.isEmpty {
+                    Button {
+                        search.query = ""
+                        fieldFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Clear")
+                }
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(16)
+
+            Divider()
+            results
+        }
+        .navigationTitle("Search")
+        .onAppear { fieldFocused = true }
+        .onChange(of: app.searchFocusRequest) { fieldFocused = true }
+    }
+
+    @ViewBuilder private var results: some View {
+        if let feed = app.search.results {
+            if !feed.items.isEmpty {
+                List {
+                    ForEach(Array(feed.items.enumerated()), id: \.offset) { index, user in
+                        UserRow(user: user)
+                            .onAppear {
+                                if index == feed.items.count - 1 { Task { await feed.loadMore() } }
+                            }
+                    }
+                    if feed.isLoading {
+                        ProgressView().frame(maxWidth: .infinity)
+                    }
+                }
+            } else if feed.isLoading || !feed.hasLoaded {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = feed.errorMessage {
+                LoadErrorView(message: error, retry: app.submitSearch)
+            } else {
+                ContentUnavailableView.search(text: app.search.submittedQuery)
+            }
+        } else {
+            ContentUnavailableView(
+                "Find Artists",
+                systemImage: "music.mic",
+                description: Text("Search SoundCloud for artists by name.")
+            )
+        }
+    }
+}
+
+private struct UserRow: View {
+    let user: User
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        Button {
+            app.showArtist(user)
+        } label: {
+            HStack(spacing: 12) {
+                ArtworkView(url: artworkURL(user.avatarUrl, size: .original), placeholder: "person.fill", circular: true)
+                    .frame(width: 44, height: 44)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(user.username).font(.headline)
+                    Text(Format.artistStats(tracks: user.trackCount, followers: user.followersCount))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}

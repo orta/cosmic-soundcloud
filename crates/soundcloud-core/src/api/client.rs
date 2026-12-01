@@ -3,12 +3,33 @@
 use reqwest::{Client, StatusCode};
 use std::fmt;
 
-use super::types::{Album, AlbumsResponse, LikesResponse, OfficialStreams, Playlist, StreamUrlResponse, Track, Transcoding, TracksResponse, User, UsersSearchResponse};
+use super::types::{Album, AlbumsResponse, LikesResponse, OfficialStreams, Playlist, Stream, StreamUrlResponse, Track, Transcoding, TracksResponse, User, UsersSearchResponse};
 
 const SOUNDCLOUD_API_V2: &str = "https://api-v2.soundcloud.com";
 /// The official public API, which serves unencrypted AAC HLS to third-party players
 const SOUNDCLOUD_API: &str = "https://api.soundcloud.com";
 const DEFAULT_CLIENT_ID: &str = "FPh1fGfGpygQyivIKoNCi4d6d490BOvt";
+
+/// SoundCloud's FairPlay license server, as used by soundcloud.com's own player.
+///
+/// `GET` returns the application certificate. The license is a `POST` to
+/// `?license_token=<Stream::FairPlay license_token>` with the body
+/// `spc=<base64 SPC>&assetId=<host of the playlist's skd:// key URI>`, and comes back
+/// as base64 text.
+pub const FAIRPLAY_LICENSE_URL: &str = "https://license.media-streaming.soundcloud.cloud/playback/fairplay";
+
+/// Debug: print all available transcodings
+fn log_transcodings(track: &Track) {
+    if let Some(media) = &track.media {
+        eprintln!("Available transcodings for '{}':", track.title);
+        for t in &media.transcodings {
+            eprintln!(
+                "  - protocol: {}, preset: {:?}, quality: {:?}, snipped: {}",
+                t.format.protocol, t.preset, t.quality, t.snipped
+            );
+        }
+    }
+}
 
 /// SoundCloud API error
 #[derive(Debug)]
@@ -448,21 +469,11 @@ impl SoundCloudClient {
 
     /// Get the actual stream URL for a track
     pub async fn get_stream_url(&self, track: &Track) -> Result<String, ApiError> {
-        // Debug: print all available transcodings
-        if let Some(media) = &track.media {
-            eprintln!("Available transcodings for '{}':", track.title);
-            for t in &media.transcodings {
-                eprintln!("  - protocol: {}, preset: {:?}, quality: {:?}, snipped: {}",
-                    t.format.protocol,
-                    t.preset,
-                    t.quality,
-                    t.snipped);
-            }
-        }
+        log_transcodings(track);
 
         if let Some(transcoding) = track.best_transcoding() {
             eprintln!("Selected transcoding: {} {:?}", transcoding.format.protocol, transcoding.preset);
-            return self.resolve_transcoding(track, transcoding).await;
+            return Ok(self.resolve_transcoding(track, transcoding).await?.url);
         }
 
         let drm = track.drm_transcoding().ok_or(ApiError::NoStreamUrl)?;
@@ -478,11 +489,52 @@ impl SoundCloudClient {
         }
 
         // Hand back the DRM stream: the player detects the encryption and opens the browser
-        self.resolve_transcoding(track, drm).await
+        Ok(self.resolve_transcoding(track, drm).await?.url)
     }
 
-    /// Exchange an api-v2 transcoding for its playable (signed) stream URL
-    async fn resolve_transcoding(&self, track: &Track, transcoding: &Transcoding) -> Result<String, ApiError> {
+    /// Resolve the best stream this player can use.
+    ///
+    /// Prefers unencrypted audio. Players that can license FairPlay (`fairplay: true`, i.e.
+    /// AVPlayer on macOS) get the FairPlay stream of a DRM-only track, as soundcloud.com does
+    /// in Safari. Otherwise the official API is tried for an unencrypted copy, and failing
+    /// that the track is reported as [`Stream::UnsupportedDrm`].
+    pub async fn get_stream(&self, track: &Track, fairplay: bool) -> Result<Stream, ApiError> {
+        log_transcodings(track);
+
+        if let Some(transcoding) = track.best_transcoding() {
+            eprintln!("Selected transcoding: {} {:?}", transcoding.format.protocol, transcoding.preset);
+            let url = self.resolve_transcoding(track, transcoding).await?.url;
+            return Ok(Stream::Clear { url });
+        }
+
+        if fairplay && let Some(transcoding) = track.fairplay_transcoding() {
+            eprintln!("Selected FairPlay transcoding: {:?}", transcoding.preset);
+            let resolved = self.resolve_transcoding(track, transcoding).await?;
+            let license_token = resolved
+                .license_auth_token
+                .filter(|token| !token.is_empty())
+                .ok_or(ApiError::NoStreamUrl)?;
+            return Ok(Stream::FairPlay { url: resolved.url, license_token });
+        }
+
+        if track.drm_transcoding().is_none() {
+            return Err(ApiError::NoStreamUrl);
+        }
+        match self.get_official_stream_url(track.id).await {
+            Ok(url) => {
+                eprintln!("Using official API stream for '{}'", track.title);
+                Ok(Stream::Clear { url })
+            }
+            Err(e) => {
+                eprintln!("Official API stream lookup failed for '{}': {e}", track.title);
+                Ok(Stream::UnsupportedDrm)
+            }
+        }
+    }
+
+    /// Exchange an api-v2 transcoding for its playable (signed) stream URL, plus the
+    /// license token when the stream is DRM-protected
+    async fn resolve_transcoding(&self, track: &Track, transcoding: &Transcoding) -> Result<StreamUrlResponse, ApiError> {
         let track_auth = track
             .track_authorization
             .as_ref()
@@ -502,9 +554,7 @@ impl SoundCloudClient {
             .error_for_status()?;
 
         let text = response.text().await?;
-        let stream_response: StreamUrlResponse = serde_json::from_str(&text)
-            .map_err(|e| ApiError::Json(e.to_string()))?;
-        Ok(stream_response.url)
+        serde_json::from_str(&text).map_err(|e| ApiError::Json(e.to_string()))
     }
 
     /// Look up a track's streams through the official public API.

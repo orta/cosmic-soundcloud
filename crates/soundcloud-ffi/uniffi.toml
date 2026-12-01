@@ -1,0 +1,6 @@
+# Names of the generated Swift module (macos/Sources/SoundCloudCore) and of the
+# C module wrapping the static library (macos/Frameworks/SoundCloudCoreFFI.xcframework).
+[bindings.swift]
+module_name = "SoundCloudCore"
+ffi_module_name = "SoundCloudCoreFFI"
+ffi_module_filename = "SoundCloudCoreFFI"

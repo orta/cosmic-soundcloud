@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import SoundCloudCore
+import SwiftUI
+
+struct ArtistView: View {
+    let model: ArtistModel
+
+    var body: some View {
+        @Bindable var model = model
+        VStack(alignment: .leading, spacing: 0) {
+            ArtistHeader(model: model)
+                .padding([.horizontal, .top], 24)
+                .padding(.bottom, 16)
+
+            Picker("Show", selection: $model.tab) {
+                Text("Albums").tag(ArtistTab.albums)
+                Text("Tracks").tag(ArtistTab.tracks)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .padding(.horizontal, 24)
+            .padding(.bottom, 12)
+
+            Divider()
+
+            switch model.tab {
+            case .albums:
+                ArtistAlbums(model: model)
+            case .tracks:
+                FeedTrackTable(
+                    feed: model.tracks,
+                    emptyTitle: "No Tracks",
+                    emptySymbol: "waveform",
+                    emptyMessage: "\(model.name) hasn't uploaded any tracks."
+                )
+            }
+        }
+        .navigationTitle(model.name)
+        .task { await model.load() }
+    }
+}
+
+private struct ArtistHeader: View {
+    let model: ArtistModel
+
+    var body: some View {
+        HStack(spacing: 18) {
+            ArtworkView(url: artworkURL(model.avatarUrl, size: .medium), placeholder: "person.fill", circular: true)
+                .frame(width: 88, height: 88)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.name)
+                    .font(.largeTitle.bold())
+                    .lineLimit(1)
+                if let user = model.user {
+                    HStack(spacing: 12) {
+                        Text(Format.artistStats(tracks: user.trackCount, followers: user.followersCount))
+                            .foregroundStyle(.secondary)
+                        if let profile = user.permalinkUrl.flatMap(URL.init(string:)) {
+                            Link(destination: profile) {
+                                Label("SoundCloud", systemImage: "arrow.up.right.square")
+                            }
+                        }
+                    }
+                } else if let error = model.errorMessage {
+                    Text(error).foregroundStyle(.secondary)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+        }
+    }
+}
+
+private struct ArtistAlbums: View {
+    let model: ArtistModel
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        @Bindable var model = model
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text(model.albumsHeading).font(.headline)
+                    Spacer()
+                    Picker("Show", selection: $model.albumFilter) {
+                        ForEach(AlbumFilter.allCases) { filter in
+                            Text(filter.label).tag(filter)
+                        }
+                    }
+                    .fixedSize()
+                }
+
+                if !model.albumsLoaded {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if model.filteredAlbums.isEmpty {
+                    Text("No \(model.albumFilter.label.lowercased()) found.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    CardGrid {
+                        ForEach(model.filteredAlbums) { album in
+                            CollectionCard(
+                                title: album.title,
+                                subtitle: subtitle(for: album),
+                                artworkURL: artworkURL(album.artworkUrl, size: .medium),
+                                isLoading: app.loadingCollectionID == album.id
+                            ) {
+                                app.playCollection(id: album.id)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(24)
+        }
+    }
+
+    /// "2024 · 12 tracks"
+    private func subtitle(for album: Album) -> String {
+        let tracks = album.trackCount == 1 ? "1 track" : "\(album.trackCount) tracks"
+        guard let year = album.releaseYear else { return tracks }
+        return "\(year) · \(tracks)"
+    }
+}

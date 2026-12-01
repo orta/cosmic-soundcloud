@@ -8,17 +8,35 @@ This project uses [just](https://github.com/casey/just) as the command runner:
 
 - `just` - Build release (default)
 - `just run` - Build and run with `RUST_BACKTRACE=full`
-- `just check` - Run clippy with pedantic warnings (`-W clippy::pedantic`)
+- `just check` - Run clippy with pedantic warnings (`-W clippy::pedantic`) across the workspace
 - `just check-json` - Clippy with JSON output for IDE integration
 - `just build-debug` - Debug build
 - `just install` - Install to system (uses `rootdir` and `prefix` variables)
 - `just clean` - Clean build artifacts
+- `just mac` / `just mac-run` / `just mac-test` - Build, launch or test the macOS app (see `macos/README.md`)
+
+The workspace needs Rust 1.88+ (edition 2024 with let-chains). The COSMIC app only builds on Linux: libcosmic's `wayland` feature needs `xkbcommon`. On macOS you can still build and test `soundcloud-core`, `soundcloud-ffi` and the Swift app.
 
 ## Architecture
 
-This is a COSMIC desktop application built with libcosmic (Iced-based GUI framework for Pop!_OS/COSMIC desktop).
+A Cargo workspace with two front-ends sharing one Rust core:
 
-### Core Structure
+- **`crates/soundcloud-core`** - UI-independent Rust shared by both apps:
+  - `api/` - SoundCloud api-v2 client (`SoundCloudClient`) and response types:
+    - `get_stream_url()` is the COSMIC app's path.
+    - `get_stream(track, fairplay)` returns `Stream::{Clear, FairPlay, UnsupportedDrm}`. The FairPlay variant carries the `licenseAuthToken`, and `FAIRPLAY_LICENSE_URL` documents the licence exchange.
+  - `audio/` - `AudioPlayer` thread (rodio output, HLS segment download, disk cache for preloading, DRM detection)
+  - `playback.rs` - `Queue` (next/previous/repeat rules) and `PlaybackController`, which drives an `AudioBackend` from a queue (stream resolution, auto-advance, preload at 25%, Rocksky scrobble) and emits `PlayerEvent`s:
+    - The backend is the rodio engine (`AudioBackend::builtin()`), or a platform player speaking the same `AudioCommand`/`AudioEvent` protocol. The macOS app uses AVPlayer, which can also play FairPlay.
+    - Used by the macOS app. The COSMIC app still runs its own queue logic in `app.rs`.
+  - `albums.rs` - album de-duplication for artist pages
+  - `rocksky.rs` - Rocksky (Last.fm-compatible) scrobbling
+- **Root package (`src/`)** - the COSMIC app, described below
+- **`crates/soundcloud-ffi`** - UniFFI bindings over the core for Swift. Its records mirror the core types field-for-field, so when a core type changes, update its mirror and `From` impls here. `crates/uniffi-bindgen` is the bindgen CLI.
+- **`macos/`** - the SwiftUI app (SwiftPM package). `macos/scripts/build-core.sh` builds the Rust static library into `Frameworks/SoundCloudCoreFFI.xcframework` and generates `Sources/SoundCloudCore/SoundCloudCore.swift` (both git-ignored). `macos/scripts/bundle.sh` makes the `.app`. Models are `@MainActor @Observable` classes in `Sources/SoundCloudMac/Models`, and `PlayerModel` mirrors the Rust `PlaybackController`. Audio plays through `Sources/SoundCloudPlayback`: `AVPlaybackEngine` and the FairPlay key loader, behind the FFI `AudioOutput` protocol.
+- **Swift 6 isolation:** AVFoundation and MediaPlayer call some closures on their own queues. A closure created inside a `@MainActor` type traps there, which is how the Now Playing artwork crash happened. Create such closures in `nonisolated` code, or deliver them to the main queue (Combine `.receive(on: DispatchQueue.main)`, `addPeriodicTimeObserver(queue: .main)`).
+
+### COSMIC App Structure
 
 - **`src/main.rs`** - Entry point: initializes i18n, configures window settings, runs the cosmic app event loop
 - **`src/app.rs`** - Main application model implementing `cosmic::Application` trait with:
@@ -43,4 +61,4 @@ Translations in `i18n/{lang_code}/cosmic_soundcloud.ftl` using Fluent format. Us
 
 ### App ID
 
-The application ID is `com.github.orta.cosmic-soundcloud` (defined in justfile and `APP_ID` constant in app.rs).
+The COSMIC application ID is `com.github.orta.cosmic-soundcloud` (defined in justfile and `APP_ID` constant in app.rs). The macOS bundle ID is `com.github.orta.soundcloud-mac` (`macos/Resources/Info.plist`, and the Keychain service in `Keychain.swift`).

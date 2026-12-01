@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
-mod api;
 mod app;
 mod audio;
 mod config;
 mod i18n;
 mod keyring;
-mod rocksky;
 
 fn main() -> cosmic::iced::Result {
     // Get the system's preferred languages.

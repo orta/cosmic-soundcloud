@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import AppKit
+import SoundCloudCore
+import SwiftUI
+
+/// A row in a track table. Identified by position, since history can list a track twice.
+private struct TrackRow: Identifiable {
+    let id: Int
+    let track: Track
+}
+
+/// Tracks in a sortable-looking Music-style table. Double-click (or Return) plays from
+/// that row with the whole list as the queue.
+struct TrackTable: View {
+    let tracks: [Track]
+    /// Called when the last row scrolls into view, to fetch the next page.
+    var onReachEnd: (@MainActor () -> Void)?
+
+    @Environment(AppModel.self) private var app
+    @Environment(PlayerModel.self) private var player
+    @State private var selection: Set<Int> = []
+
+    var body: some View {
+        let rows = tracks.enumerated().map { TrackRow(id: $0.offset, track: $0.element) }
+        let lastID = rows.last?.id
+        let currentID = player.currentTrack?.id
+
+        Table(rows, selection: $selection) {
+            TableColumn("") { row in
+                TrackArtworkCell(
+                    track: row.track,
+                    isCurrent: row.track.id == currentID,
+                    status: player.status
+                )
+                .onAppear {
+                    if row.id == lastID { onReachEnd?() }
+                }
+            }
+            .width(32)
+
+            TableColumn("Title") { row in
+                Text(row.track.title)
+                    .fontWeight(row.track.id == currentID ? .semibold : .regular)
+                    .foregroundStyle(row.track.id == currentID ? Color.soundCloud : Color.primary)
+                    .lineLimit(1)
+                    .help(row.track.title)
+            }
+            .width(min: 160, ideal: 320)
+
+            TableColumn("Artist") { row in
+                ArtistLink(user: row.track.user)
+            }
+            .width(min: 100, ideal: 180)
+
+            TableColumn("Plays") { row in
+                Text(row.track.playbackCount, format: .number.notation(.compactName))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .width(56)
+
+            TableColumn("Time") { row in
+                Text(Format.duration(seconds: row.track.duration))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .width(52)
+
+            TableColumn("") { row in
+                LikeButton(track: row.track)
+            }
+            .width(24)
+        }
+        .contextMenu(forSelectionType: Int.self) { ids in
+            if let index = ids.min(), tracks.indices.contains(index) {
+                TrackMenuItems(track: tracks[index]) { play(from: index) }
+            }
+        } primaryAction: { ids in
+            if let index = ids.min() { play(from: index) }
+        }
+    }
+
+    private func play(from index: Int) {
+        player.play(tracks, startingAt: index)
+    }
+}
+
+/// Small artwork, overlaid with a speaker on the track that's playing.
+private struct TrackArtworkCell: View {
+    let track: Track
+    let isCurrent: Bool
+    let status: PlaybackStatus
+
+    var body: some View {
+        ArtworkView(url: artworkURL(track.artworkUrl, size: .small))
+            .frame(width: 28, height: 28)
+            .overlay {
+                if isCurrent {
+                    ZStack {
+                        Color.black.opacity(0.45)
+                        if status == .buffering {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: status == .playing ? "speaker.wave.2.fill" : "speaker.fill")
+                                .font(.caption)
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+            }
+    }
+}
+
+/// Context menu actions for a track.
+struct TrackMenuItems: View {
+    let track: Track
+    let play: @MainActor () -> Void
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        Button("Play", action: play)
+        Button(app.isLiked(track) ? "Unlike" : "Like") { app.toggleLike(track) }
+        Button("Go to \(track.user.username)") { app.showArtist(track.user) }
+        if let permalink = track.permalinkUrl {
+            Divider()
+            Button("Open on SoundCloud") { openOnSoundCloud(permalink) }
+            Button("Copy Link") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(permalink, forType: .string)
+            }
+        }
+    }
+}
+
+/// A `TrackTable` over a paginated feed, with loading, empty and error states.
+struct FeedTrackTable: View {
+    let feed: Feed<Track>
+    let emptyTitle: String
+    let emptySymbol: String
+    let emptyMessage: String
+
+    var body: some View {
+        Group {
+            if !feed.items.isEmpty {
+                TrackTable(tracks: feed.items, onReachEnd: feed.hasMore ? loadMore : nil)
+            } else if !feed.hasLoaded || feed.isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = feed.errorMessage {
+                LoadErrorView(message: error) { Task { await feed.reload() } }
+            } else {
+                ContentUnavailableView(emptyTitle, systemImage: emptySymbol, description: Text(emptyMessage))
+            }
+        }
+        .task { await feed.loadIfNeeded() }
+    }
+
+    private func loadMore() {
+        Task { await feed.loadMore() }
+    }
+}

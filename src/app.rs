@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::api::{Album, Playlist, SoundCloudClient, Track, User};
-use crate::audio::{open_in_browser, system_volume, AudioCommand, AudioEvent, AudioPlayer};
+use crate::audio::{open_in_browser, system_volume};
 use crate::config::{Config, RecentArtist};
 use crate::fl;
 use crate::keyring;
-use crate::rocksky;
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::alignment::{Horizontal, Vertical};
@@ -14,6 +12,10 @@ use cosmic::iced::keyboard::{self, key::Named};
 use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::widget::{self, about::About, icon, image, menu, nav_bar, segmented_button};
 use cosmic::{iced_futures, prelude::*, Element};
+use soundcloud_core::albums::{dedup_albums, extract_year};
+use soundcloud_core::api::{Album, Playlist, SoundCloudClient, Track, User};
+use soundcloud_core::audio::{AudioCommand, AudioEvent, AudioPlayer};
+use soundcloud_core::rocksky;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
@@ -31,76 +33,6 @@ fn format_number(n: u32) -> String {
         result.push(c);
     }
     result
-}
-
-/// Extract a 4-digit year from a date string like "2024-01-15"
-fn extract_year(date: Option<&str>) -> Option<u32> {
-    date?.split('-').next()?.parse().ok()
-}
-
-/// De-duplicate albums based on their inline track stubs.
-/// Albums sharing the same set of track stub titles are considered duplicates.
-/// Prefers more tracks, or the latest release if years differ by more than 2.
-fn dedup_albums(albums: Vec<Album>) -> Vec<Album> {
-    // Build a fingerprint per album from sorted track stub titles
-    let mut fingerprints: HashMap<u64, String> = HashMap::new();
-    for album in &albums {
-        let titles: Vec<String> = album
-            .track_stubs
-            .iter()
-            .filter(|t| t.is_complete())
-            .map(|t| t.title.to_lowercase())
-            .collect();
-        let fp = if titles.is_empty() {
-            format!("__unique_{}", album.id)
-        } else {
-            let mut sorted = titles;
-            sorted.sort();
-            sorted.join("|")
-        };
-        fingerprints.insert(album.id, fp);
-    }
-
-    // Group albums by fingerprint and pick the best from each group
-    let mut groups: HashMap<&str, Vec<&Album>> = HashMap::new();
-    for album in &albums {
-        let fp = fingerprints.get(&album.id).unwrap();
-        groups.entry(fp.as_str()).or_default().push(album);
-    }
-
-    let mut winners: HashSet<u64> = HashSet::new();
-    for group in groups.values() {
-        let best = pick_best_album(group);
-        winners.insert(best);
-    }
-
-    // Return albums in original order, keeping only winners
-    albums.into_iter().filter(|a| winners.contains(&a.id)).collect()
-}
-
-/// Given a group of duplicate albums, return the id of the preferred one.
-fn pick_best_album(albums: &[&Album]) -> u64 {
-    let mut best = albums[0];
-    for &album in &albums[1..] {
-        let best_year = extract_year(best.release_date.as_deref());
-        let album_year = extract_year(album.release_date.as_deref());
-
-        // If years differ by more than 2, prefer the latest
-        if let (Some(by), Some(ay)) = (best_year, album_year) {
-            if (i64::from(ay) - i64::from(by)).unsigned_abs() > 2 {
-                if ay > by {
-                    best = album;
-                }
-                continue;
-            }
-        }
-
-        // Otherwise prefer more tracks
-        if album.track_count > best.track_count {
-            best = album;
-        }
-    }
-    best.id
 }
 
 /// Authentication state
@@ -797,7 +729,7 @@ impl cosmic::Application for AppModel {
                 self.preloaded_track_id = None;
 
                 // Clear preloaded audio cache
-                crate::audio::cache::clear_cache();
+                soundcloud_core::audio::cache::clear_cache();
 
                 // Delete token from keyring (if available)
                 let _ = keyring::delete_token();
@@ -1100,6 +1032,7 @@ impl cosmic::Application for AppModel {
                             track_id,
                             stream_url: url,
                             permalink_url,
+                            license_token: None,
                         });
                     }
                 }

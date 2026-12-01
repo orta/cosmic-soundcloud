@@ -6,7 +6,15 @@ license = "MPL-2.0"
 description = "Soundcloud for COSMIC folks"
 repository = "https://github.com/pop-os/cosmic-app-template"
 
+# The root package is the COSMIC app. `soundcloud-core` is shared with the macOS app,
+# which reaches it through `soundcloud-ffi` (see macos/README.md).
+[workspace]
+members = ["crates/soundcloud-core", "crates/soundcloud-ffi", "crates/uniffi-bindgen"]
+
 [dependencies]
+# SoundCloud API, audio engine and Rocksky scrobbling (on Linux requires libasound2-dev)
+soundcloud-core = { path = "crates/soundcloud-core" }
+
 futures-util = "0.3.31"
 i18n-embed = { version = "0.16", features = [
     "fluent-system",
@@ -17,27 +25,15 @@ open = "5.3.2"
 rust-embed = "8.8.0"
 tokio = { version = "1.48.0", features = ["full"] }
 
-# SoundCloud API
+# Artwork downloads and the Rocksky HTTP client
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-
-# Audio playback (requires libasound2-dev: sudo apt install libasound2-dev)
-rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
-stream-download = { version = "0.8", features = ["reqwest-rustls"] }
-
-# HLS streaming
-m3u8-rs = "6"
 
 # Utilities
 parking_lot = "0.12"
 
 # Secure credential storage
 keyring = "3"
-urlencoding = "2.1.3"
-
-# Cache directory
-dirs = "6"
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"

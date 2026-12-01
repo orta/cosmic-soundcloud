@@ -2,11 +2,43 @@
 
 use super::{cache, hls};
 use reqwest::Client;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use rodio::cpal::BufferSize;
+use rodio::{Decoder, DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink, Player, Source};
 use std::io::Cursor;
 use stream_download::storage::temp::TempStorageProvider;
 use stream_download::{Settings, StreamDownload};
 use tokio::sync::mpsc;
+
+const AUDIO_THREAD_NAME: &str = "soundcloud-audio";
+
+/// Open the default audio output.
+///
+/// rodio asks for a fixed ~50ms buffer (2048 frames at 44.1kHz), which some devices reject:
+/// AirPlay and Sonos speakers on macOS only accept up to 1024. Its own fallback skips every
+/// macOS device, so on failure retry the default device and let the OS pick the buffer size.
+fn open_output() -> Result<MixerDeviceSink, DeviceSinkError> {
+    DeviceSinkBuilder::open_default_sink().or_else(|original| {
+        DeviceSinkBuilder::from_default_device()
+            .and_then(|builder| builder.with_buffer_size(BufferSize::Default).open_stream())
+            .map_err(|retry| {
+                eprintln!("Audio output retry with the OS buffer size failed: {}", error_chain(&retry));
+                original
+            })
+    })
+}
+
+/// An error and its causes, e.g. "Error opening the stream with the OS: Buffer size 2048
+/// is not in the supported range 14..=1024".
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
 
 /// Commands sent to the audio player thread
 #[derive(Debug, Clone)]
@@ -16,6 +48,9 @@ pub enum AudioCommand {
         track_id: Option<u64>,
         stream_url: String,
         permalink_url: Option<String>,
+        /// Set for FairPlay streams, for players that can license them (AVPlayer on
+        /// macOS). The built-in engine can't, and is never sent one.
+        license_token: Option<String>,
     },
     /// Preload audio data for a track into the disk cache without playing
     Preload {
@@ -81,24 +116,28 @@ impl AudioPlayer {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<AudioCommand>(32);
         let (evt_tx, evt_rx) = mpsc::channel::<AudioEvent>(32);
 
-        std::thread::spawn(move || {
-            // Set up panic handler for this thread
+        let thread = std::thread::Builder::new().name(AUDIO_THREAD_NAME.to_string());
+        let spawned = thread.spawn(move || {
+            // Report panics on this thread to the UI. The hook is process-wide, so ignore
+            // other threads' panics, and use try_send: blocking_send panics when called
+            // from inside a Tokio runtime, which would turn any panic into an abort.
             let evt_tx_panic = evt_tx.clone();
             let orig_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                eprintln!("Audio thread panic: {info}");
-                let _ = evt_tx_panic.blocking_send(AudioEvent::Error(
-                    format!("Audio thread panic: {info}")
-                ));
+                if std::thread::current().name() == Some(AUDIO_THREAD_NAME) {
+                    eprintln!("Audio thread panic: {info}");
+                    let _ = evt_tx_panic.try_send(AudioEvent::Error(format!("Audio thread panic: {info}")));
+                }
                 orig_hook(info);
             }));
 
             // Open the default audio output - must be kept alive
-            let mut output = match DeviceSinkBuilder::open_default_sink() {
+            let mut output = match open_output() {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = evt_tx.blocking_send(AudioEvent::Error(format!(
-                        "Failed to create audio output: {e}"
+                        "Failed to create audio output: {}",
+                        error_chain(&e)
                     )));
                     return;
                 }
@@ -134,7 +173,7 @@ impl AudioPlayer {
                     tokio::select! {
                         cmd = cmd_rx.recv() => {
                             match cmd {
-                                Some(AudioCommand::Play { track_id, stream_url, permalink_url }) => {
+                                Some(AudioCommand::Play { track_id, stream_url, permalink_url, .. }) => {
                                     player.play_url(track_id, &stream_url, permalink_url.as_deref()).await;
                                     was_playing = true;
                                 }
@@ -182,6 +221,10 @@ impl AudioPlayer {
                 }
             });
         });
+        if let Err(e) = spawned {
+            // The event sender went down with the closure, so callers see a closed channel
+            eprintln!("Failed to start the audio thread: {e}");
+        }
 
         (cmd_tx, evt_rx)
     }
