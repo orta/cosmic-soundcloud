@@ -12,6 +12,11 @@ private struct TrackRow: Identifiable {
 
 /// Tracks in a sortable-looking Music-style table. Double-click (or Return) plays from
 /// that row with the whole list as the queue.
+///
+/// On macOS 15, `Table` cells don't reliably inherit the environment. While the table
+/// scrolls or its rows change, a cell can be rebuilt without it, and
+/// `@Environment(AppModel.self)` traps. So every cell or menu that reads `AppModel` gets
+/// `.environment(app)` again.
 struct TrackTable: View {
     let tracks: [Track]
     /// Called when the last row scrolls into view, to fetch the next page.
@@ -50,6 +55,7 @@ struct TrackTable: View {
 
             TableColumn("Artist") { row in
                 ArtistLink(user: row.track.user)
+                    .environment(app)
             }
             .width(min: 100, ideal: 180)
 
@@ -71,12 +77,14 @@ struct TrackTable: View {
 
             TableColumn("") { row in
                 LikeButton(track: row.track)
+                    .environment(app)
             }
             .width(24)
         }
         .contextMenu(forSelectionType: Int.self) { ids in
             if let index = ids.min(), tracks.indices.contains(index) {
                 TrackMenuItems(track: tracks[index]) { play(from: index) }
+                    .environment(app)
             }
         } primaryAction: { ids in
             if let index = ids.min() { play(from: index) }
