@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use std::fmt;
 
-use super::types::{Album, AlbumsResponse, LikesResponse, Playlist, StreamUrlResponse, Track, TracksResponse, User, UsersSearchResponse};
+use super::types::{Album, AlbumsResponse, LikesResponse, OfficialStreams, Playlist, StreamUrlResponse, Track, Transcoding, TracksResponse, User, UsersSearchResponse};
 
 const SOUNDCLOUD_API_V2: &str = "https://api-v2.soundcloud.com";
+/// The official public API, which serves unencrypted AAC HLS to third-party players
+const SOUNDCLOUD_API: &str = "https://api.soundcloud.com";
 const DEFAULT_CLIENT_ID: &str = "FPh1fGfGpygQyivIKoNCi4d6d490BOvt";
 
 /// SoundCloud API error
@@ -450,27 +452,42 @@ impl SoundCloudClient {
         if let Some(media) = &track.media {
             eprintln!("Available transcodings for '{}':", track.title);
             for t in &media.transcodings {
-                eprintln!("  - protocol: {}, mime: {}, url: {}...",
+                eprintln!("  - protocol: {}, preset: {:?}, quality: {:?}, snipped: {}",
                     t.format.protocol,
-                    t.format.mime_type,
-                    &t.url[..t.url.len().min(80)]);
+                    t.preset,
+                    t.quality,
+                    t.snipped);
             }
         }
 
-        // Use encrypted HLS (only working option since Dec 2025)
-        let transcoding = track
-            .best_transcoding()
-            .ok_or(ApiError::NoStreamUrl)?;
+        if let Some(transcoding) = track.best_transcoding() {
+            eprintln!("Selected transcoding: {} {:?}", transcoding.format.protocol, transcoding.preset);
+            return self.resolve_transcoding(track, transcoding).await;
+        }
 
-        eprintln!("Selected transcoding: {}", &transcoding.url[..transcoding.url.len().min(100)]);
+        let drm = track.drm_transcoding().ok_or(ApiError::NoStreamUrl)?;
 
-        // Get track authorization token
+        // api-v2 only offers DRM streams for this track (common for label uploads).
+        // The official API serves AAC HLS to third-party players, so try that first.
+        match self.get_official_stream_url(track.id).await {
+            Ok(url) => {
+                eprintln!("Using official API stream for '{}'", track.title);
+                return Ok(url);
+            }
+            Err(e) => eprintln!("Official API stream lookup failed for '{}': {e}", track.title),
+        }
+
+        // Hand back the DRM stream: the player detects the encryption and opens the browser
+        self.resolve_transcoding(track, drm).await
+    }
+
+    /// Exchange an api-v2 transcoding for its playable (signed) stream URL
+    async fn resolve_transcoding(&self, track: &Track, transcoding: &Transcoding) -> Result<String, ApiError> {
         let track_auth = track
             .track_authorization
             .as_ref()
             .ok_or(ApiError::NoStreamUrl)?;
 
-        // The transcoding URL returns a redirect to the actual stream
         let url = format!(
             "{}?client_id={}&track_authorization={}",
             transcoding.url, self.client_id, track_auth
@@ -481,11 +498,40 @@ impl SoundCloudClient {
             .get(&url)
             .header("Authorization", self.auth_header())
             .send()
-            .await?;
+            .await?
+            .error_for_status()?;
 
         let text = response.text().await?;
         let stream_response: StreamUrlResponse = serde_json::from_str(&text)
             .map_err(|e| ApiError::Json(e.to_string()))?;
         Ok(stream_response.url)
+    }
+
+    /// Look up a track's streams through the official public API.
+    ///
+    /// This sends the same token as everything else. A token copied from soundcloud.com
+    /// may not be accepted here (that is unverified), so callers treat failure as normal.
+    async fn get_official_stream_url(&self, track_id: u64) -> Result<String, ApiError> {
+        let url = format!("{SOUNDCLOUD_API}/tracks/soundcloud:tracks:{track_id}/streams");
+
+        let response = self
+            .http
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .header("Accept", "application/json; charset=utf-8")
+            .send()
+            .await?;
+
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(ApiError::Unauthorized),
+            StatusCode::NOT_FOUND => return Err(ApiError::NotFound),
+            _ => {}
+        }
+
+        let streams: OfficialStreams = response.error_for_status()?.json().await?;
+        streams
+            .hls_aac_160_url
+            .or(streams.hls_aac_96_url)
+            .ok_or(ApiError::NoStreamUrl)
     }
 }

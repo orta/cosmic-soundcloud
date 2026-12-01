@@ -1280,16 +1280,10 @@ impl cosmic::Application for AppModel {
             Message::PreloadStreamUrlLoaded(track_id, result) => match result {
                 Ok(stream_url) => {
                     if let Some(tx) = &self.audio_cmd_tx {
-                        let permalink_url = self
-                            .current_playlist
-                            .iter()
-                            .find(|t| t.id == track_id)
-                            .and_then(|t| t.permalink_url.clone());
                         eprintln!("[preload] Sending preload command for track {track_id}");
                         let _ = tx.blocking_send(AudioCommand::Preload {
                             track_id,
                             stream_url,
-                            permalink_url,
                         });
                     }
                 }

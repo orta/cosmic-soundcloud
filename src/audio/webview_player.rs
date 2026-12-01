@@ -2,9 +2,10 @@
 
 //! Browser fallback for DRM-protected content
 //!
-//! SoundCloud uses Microsoft PlayReady DRM which requires a CDM (Content Decryption Module)
-//! that's only available in commercial browsers like Chrome, Edge, and Firefox.
-//! When DRM content is detected, we offer to open the track in the user's default browser.
+//! Some tracks (often label uploads) are only streamed with DRM: FairPlay, Widevine or
+//! PlayReady. Those need a licensed CDM (Content Decryption Module), which only browsers
+//! like Chrome, Edge, Firefox and Safari ship. When DRM content is detected, we open the
+//! track in the user's default browser.
 
 /// Open a SoundCloud track URL in the default browser
 pub fn open_in_browser(track_url: &str) -> Result<(), String> {

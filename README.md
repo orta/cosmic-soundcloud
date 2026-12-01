@@ -58,20 +58,19 @@ It is recommended to build a source tarball with the vendored dependencies, whic
 
 The app uses a background audio player thread that receives commands via async channels. Here's the playback flow:
 
-1. Stream URL Resolution: When you play a track, the app requests stream URLs from SoundCloud's API. Tracks have multiple "transcodings" (stream formats) - the app prefers HLS streams, then progressive (direct) streams.
+1. Stream URL Resolution: When you play a track, the app requests stream URLs from SoundCloud's API. Tracks have multiple "transcodings" (stream formats). Since SoundCloud dropped MP3 and Opus at the end of 2025, these are normally AAC over HLS (`aac_160k`, `aac_96k`, plus `aac_256k` for Go+). The app picks the best unencrypted one: full track over preview, then higher quality, then HLS over progressive.
 
 2. Audio Player: The [`AudioPlayer`](src/audio/player.rs) runs in a dedicated thread using [rodio][rodio] for audio output. It communicates with the main app via `AudioCommand` and `AudioEvent` message channels.
 
 3. Stream Types:
 
-   - Progressive streams: Direct MP3/MP4 files streamed using [`stream-download`][stream-download] for buffered playback
-   - HLS streams: The app downloads all `.m3u8` playlist segments, concatenates them in memory, then decodes and plays the result
+   - HLS streams: The app downloads every segment of the `.m3u8` playlist (AAC in fragmented MP4), joins them in memory, then decodes and plays the result
+   - Progressive streams: Direct files streamed using [`stream-download`][stream-download] for buffered playback (SoundCloud rarely serves these now)
 
-4. **DRM Handling**: Some tracks use encrypted HLS (PlayReady/Widevine DRM). When detected, the app falls back to [yt-dlp][yt-dlp] to extract an unencrypted stream URL. If that fails, it offers to open the track in your browser.
+4. **DRM Handling**: Some tracks, often label uploads, are only offered as DRM-protected HLS: `cbc-encrypted-hls` (FairPlay) or `ctr-encrypted-hls` (Widevine/PlayReady). For those the app first asks the official API (`api.soundcloud.com/tracks/{urn}/streams`) for an unencrypted AAC stream. If that isn't available, it opens the track in your browser, since DRM needs a browser's licensed decryption module.
 
 [rodio]: https://github.com/RustAudio/rodio
 [stream-download]: https://github.com/aschey/stream-download-rs
-[yt-dlp]: https://github.com/yt-dlp/yt-dlp
 
 ## Developers
 

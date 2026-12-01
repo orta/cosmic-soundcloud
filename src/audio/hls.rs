@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! HLS streaming support for SoundCloud's encrypted streams
+//! HLS playlist parsing and segment download for SoundCloud streams
 
-use m3u8_rs::{MediaPlaylist, Playlist};
+use m3u8_rs::{KeyMethod, MediaPlaylist, Playlist};
 use reqwest::Client;
 
 /// HLS stream information
@@ -67,9 +67,9 @@ fn parse_media_playlist(playlist: &MediaPlaylist, base_url: &str) -> HlsStream {
     // Extract base URL for relative segment paths
     let base = base_url.rsplit_once('/').map(|(b, _)| b).unwrap_or(base_url);
 
-    // Get encryption info from the first key tag if present
+    // Get encryption info from the first key tag if present (METHOD=NONE means unencrypted)
     let encryption = playlist.segments.iter()
-        .find_map(|s| s.key.as_ref())
+        .find_map(|s| s.key.as_ref().filter(|key| key.method != KeyMethod::None))
         .map(|key| HlsEncryption {
             method: format!("{:?}", key.method),
             uri: key.uri.clone(),

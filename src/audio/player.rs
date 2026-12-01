@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use super::{cache, hls, ytdlp};
+use super::{cache, hls};
 use reqwest::Client;
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use std::io::Cursor;
 use stream_download::storage::temp::TempStorageProvider;
 use stream_download::{Settings, StreamDownload};
@@ -21,7 +21,6 @@ pub enum AudioCommand {
     Preload {
         track_id: u64,
         stream_url: String,
-        permalink_url: Option<String>,
     },
     /// Pause playback
     Pause,
@@ -60,9 +59,10 @@ pub enum AudioEvent {
 
 /// Audio player that runs in a background thread
 pub struct AudioPlayer {
-    _stream: OutputStream,
-    stream_handle: OutputStreamHandle,
-    sink: Option<Sink>,
+    /// The audio output device - must be kept alive for playback
+    output: MixerDeviceSink,
+    /// Playback queue for the current track
+    sink: Option<Player>,
     volume: f32,
     event_tx: mpsc::Sender<AudioEvent>,
     http_client: Client,
@@ -93,8 +93,8 @@ impl AudioPlayer {
                 orig_hook(info);
             }));
 
-            // Create the audio output stream - must be kept alive
-            let (stream, stream_handle) = match OutputStream::try_default() {
+            // Open the default audio output - must be kept alive
+            let mut output = match DeviceSinkBuilder::open_default_sink() {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = evt_tx.blocking_send(AudioEvent::Error(format!(
@@ -103,10 +103,10 @@ impl AudioPlayer {
                     return;
                 }
             };
+            output.log_on_drop(false);
 
             let mut player = AudioPlayer {
-                _stream: stream,
-                stream_handle,
+                output,
                 sink: None,
                 volume: 0.8,
                 event_tx: evt_tx.clone(),
@@ -138,8 +138,8 @@ impl AudioPlayer {
                                     player.play_url(track_id, &stream_url, permalink_url.as_deref()).await;
                                     was_playing = true;
                                 }
-                                Some(AudioCommand::Preload { track_id, stream_url, permalink_url }) => {
-                                    player.preload(track_id, &stream_url, permalink_url.as_deref()).await;
+                                Some(AudioCommand::Preload { track_id, stream_url }) => {
+                                    player.preload(track_id, &stream_url).await;
                                 }
                                 Some(AudioCommand::Pause) => {
                                     player.pause().await;
@@ -211,7 +211,7 @@ impl AudioPlayer {
         // Check if this is an HLS stream (m3u8)
         if url.contains(".m3u8") {
             eprintln!("  -> HLS stream detected");
-            self.play_hls(url, permalink_url, false).await;
+            self.play_hls(url, permalink_url).await;
             return;
         }
 
@@ -271,41 +271,31 @@ impl AudioPlayer {
             }
         };
 
-        // Create sink and play
-        match Sink::try_new(&self.stream_handle) {
-            Ok(sink) => {
-                eprintln!("  -> Playing!");
-                sink.set_volume(self.volume);
-                sink.append(source);
-                self.sink = Some(sink);
-                // Start position tracking
-                self.playback_start = Some(std::time::Instant::now());
-                self.accumulated_time = 0.0;
-                self.is_paused = false;
-                let _ = self.event_tx.send(AudioEvent::Playing).await;
-            }
-            Err(e) => {
-                eprintln!("  -> Sink creation FAILED: {e}");
-                let _ = self
-                    .event_tx
-                    .send(AudioEvent::Error(format!("Failed to create sink: {e}")))
-                    .await;
-            }
-        }
+        eprintln!("  -> Playing!");
+        self.start_playback(source).await;
     }
 
-    /// Play audio directly from in-memory data (used for cached tracks)
+    /// Play audio from in-memory data (downloaded HLS segments or a cached track)
     async fn play_from_data(&mut self, data: Vec<u8>) {
         let _ = self.event_tx.send(AudioEvent::Buffering(true)).await;
 
-        let cursor = Cursor::new(data);
-        let source = match Decoder::new(cursor) {
+        // SoundCloud's AAC HLS is fragmented MP4, which symphonia can only read from a
+        // seekable source when it also knows the byte length (rodio 0.19 omitted it and
+        // panicked).
+        let byte_len = data.len() as u64;
+        let decoded = Decoder::builder()
+            .with_data(Cursor::new(data))
+            .with_byte_len(byte_len)
+            .with_seekable(true)
+            .build();
+
+        let source = match decoded {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("  -> Decode cached data FAILED: {e}");
+                eprintln!("  -> Decode in-memory audio FAILED: {e}");
                 let _ = self
                     .event_tx
-                    .send(AudioEvent::Error(format!("Failed to decode cached audio: {e}")))
+                    .send(AudioEvent::Error(format!("Failed to decode audio: {e}")))
                     .await;
                 let _ = self.event_tx.send(AudioEvent::Buffering(false)).await;
                 return;
@@ -314,31 +304,26 @@ impl AudioPlayer {
 
         let _ = self.event_tx.send(AudioEvent::Buffering(false)).await;
 
-        match Sink::try_new(&self.stream_handle) {
-            Ok(sink) => {
-                eprintln!("  -> Playing from cache!");
-                sink.set_volume(self.volume);
-                sink.append(source);
-                self.sink = Some(sink);
-                self.playback_start = Some(std::time::Instant::now());
-                self.accumulated_time = 0.0;
-                self.is_paused = false;
-                let _ = self.event_tx.send(AudioEvent::Playing).await;
-            }
-            Err(e) => {
-                eprintln!("  -> Sink creation FAILED: {e}");
-                let _ = self
-                    .event_tx
-                    .send(AudioEvent::Error(format!("Failed to create sink: {e}")))
-                    .await;
-            }
-        }
+        eprintln!("  -> Playing from memory!");
+        self.start_playback(source).await;
+    }
+
+    /// Start playing a decoded source on a fresh player and begin position tracking
+    async fn start_playback<S: Source + Send + 'static>(&mut self, source: S) {
+        let sink = Player::connect_new(self.output.mixer());
+        sink.set_volume(self.volume);
+        sink.append(source);
+        self.sink = Some(sink);
+        self.playback_start = Some(std::time::Instant::now());
+        self.accumulated_time = 0.0;
+        self.is_paused = false;
+        let _ = self.event_tx.send(AudioEvent::Playing).await;
     }
 
     /// Preload audio data for a track into the disk cache without playing it.
     /// Downloads the audio data (HLS segments or progressive stream) and writes
     /// it to ~/.cache/cosmic-soundcloud/audio/{track_id}.audio
-    async fn preload(&mut self, track_id: u64, url: &str, permalink_url: Option<&str>) {
+    async fn preload(&mut self, track_id: u64, url: &str) {
         // Skip if already cached
         if cache::has_cached(track_id) {
             eprintln!("[preload] Track {track_id} already cached, skipping");
@@ -349,7 +334,7 @@ impl AudioPlayer {
         eprintln!("[preload] Starting preload for track {track_id}: {}...", &url[..url.len().min(80)]);
 
         let audio_data = if url.contains(".m3u8") {
-            self.download_hls_data(url, permalink_url).await
+            self.download_hls_data(url).await
         } else {
             self.download_progressive_data(url).await
         };
@@ -373,30 +358,12 @@ impl AudioPlayer {
     }
 
     /// Download HLS audio data without playing it. Returns the concatenated segment bytes.
-    async fn download_hls_data(&self, url: &str, permalink_url: Option<&str>) -> Option<Vec<u8>> {
+    async fn download_hls_data(&self, url: &str) -> Option<Vec<u8>> {
         let playlist = hls::fetch_playlist(&self.http_client, url).await.ok()?;
 
-        // Handle encryption - try yt-dlp fallback if needed
-        if let Some(enc) = &playlist.encryption {
-            let is_commercial_drm = enc.keyformat.as_ref().is_some_and(|k| {
-                k.contains("playready")
-                    || k.contains("widevine")
-                    || k.contains("fairplay")
-                    || k.contains("urn:uuid")
-            });
-
-            if is_commercial_drm || (enc.method.contains("AES") && enc.uri.is_some()) {
-                // Try yt-dlp for encrypted content
-                if let Some(track_url) = permalink_url
-                    && !track_url.is_empty()
-                {
-                    if let Ok(ytdlp_url) = ytdlp::extract_stream_url(track_url) {
-                        let fallback_playlist = hls::fetch_playlist(&self.http_client, &ytdlp_url).await.ok()?;
-                        return self.download_hls_segments(&fallback_playlist).await;
-                    }
-                }
-                return None;
-            }
+        // Encrypted means DRM - nothing to preload, play_hls opens the browser instead
+        if playlist.encryption.is_some() {
+            return None;
         }
 
         self.download_hls_segments(&playlist).await
@@ -472,8 +439,7 @@ impl AudioPlayer {
     }
 
     /// Play an HLS stream by downloading and concatenating segments
-    /// `from_ytdlp` indicates this URL came from yt-dlp fallback (prevents recursion)
-    async fn play_hls(&mut self, url: &str, permalink_url: Option<&str>, from_ytdlp: bool) {
+    async fn play_hls(&mut self, url: &str, permalink_url: Option<&str>) {
         // Fetch and parse the m3u8 playlist
         let playlist = match hls::fetch_playlist(&self.http_client, url).await {
             Ok(p) => p,
@@ -487,83 +453,20 @@ impl AudioPlayer {
             }
         };
 
-        // Check encryption - SoundCloud uses CENC/PlayReady which requires commercial DRM
+        // SoundCloud only encrypts streams with DRM: FairPlay (`cbc-encrypted-hls`) or
+        // Widevine/PlayReady (`ctr-encrypted-hls`). Those need a licensed CDM, so hand
+        // the track off to the browser.
         if let Some(enc) = &playlist.encryption {
-            eprintln!("HLS encryption: method={}, keyformat={:?}, key_uri={:?}",
-                enc.method, enc.keyformat, enc.uri);
-
-            // Check for commercial DRM that requires a license server
-            // SAMPLE-AES alone just means encryption - it's the keyformat that determines DRM
-            let is_commercial_drm = enc.keyformat.as_ref().is_some_and(|k| {
-                k.contains("playready")     // Microsoft PlayReady
-                || k.contains("widevine")   // Google Widevine
-                || k.contains("fairplay")   // Apple FairPlay
-                || k.contains("urn:uuid")   // Generic CENC DRM
-            });
-
-            if is_commercial_drm || (enc.method.contains("AES") && enc.uri.is_some()) {
-                let drm_type = enc.keyformat.as_deref().unwrap_or("encrypted").to_string();
-
-                // If we're already from yt-dlp, don't try again (prevents infinite recursion)
-                if from_ytdlp {
-                    eprintln!("yt-dlp stream is also encrypted - giving up");
-                    let track_url = permalink_url.unwrap_or("").to_string();
-                    let _ = self
-                        .event_tx
-                        .send(AudioEvent::DrmProtected { drm_type, track_url })
-                        .await;
-                    let _ = self.event_tx.send(AudioEvent::Buffering(false)).await;
-                    return;
-                }
-
-                eprintln!("Encrypted stream detected ({}), trying yt-dlp fallback...", drm_type);
-
-                // Try yt-dlp to get an unencrypted stream
-                if let Some(track_url) = permalink_url
-                    && !track_url.is_empty()
-                {
-                    match ytdlp::extract_stream_url(track_url) {
-                        Ok(ytdlp_url) => {
-                            eprintln!("yt-dlp extracted URL: {}...", &ytdlp_url[..ytdlp_url.len().min(80)]);
-                            // Play the yt-dlp URL using play_hls_stream directly to avoid recursion
-                            self.play_hls_stream(&ytdlp_url).await;
-                            return;
-                        }
-                        Err(e) => {
-                            eprintln!("yt-dlp failed: {e}");
-                        }
-                    }
-                }
-
-                // yt-dlp failed, fall back to browser
-                let track_url = permalink_url.unwrap_or("").to_string();
-                let _ = self
-                    .event_tx
-                    .send(AudioEvent::DrmProtected { drm_type, track_url })
-                    .await;
-                let _ = self.event_tx.send(AudioEvent::Buffering(false)).await;
-                return;
-            }
+            eprintln!("DRM-protected HLS: method={}, keyformat={:?}", enc.method, enc.keyformat);
+            let drm_type = enc.keyformat.clone().unwrap_or_else(|| enc.method.clone());
+            let track_url = permalink_url.unwrap_or("").to_string();
+            let _ = self
+                .event_tx
+                .send(AudioEvent::DrmProtected { drm_type, track_url })
+                .await;
+            let _ = self.event_tx.send(AudioEvent::Buffering(false)).await;
+            return;
         }
-
-        // Stream the playlist segments
-        self.stream_hls_playlist(&playlist).await;
-    }
-
-    /// Stream an HLS playlist (no DRM check - use after verifying stream is playable)
-    async fn play_hls_stream(&mut self, url: &str) {
-        // Fetch and parse the m3u8 playlist
-        let playlist = match hls::fetch_playlist(&self.http_client, url).await {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = self
-                    .event_tx
-                    .send(AudioEvent::Error(format!("Failed to parse HLS: {e}")))
-                    .await;
-                let _ = self.event_tx.send(AudioEvent::Buffering(false)).await;
-                return;
-            }
-        };
 
         self.stream_hls_playlist(&playlist).await;
     }

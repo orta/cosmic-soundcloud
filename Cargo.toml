@@ -23,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Audio playback (requires libasound2-dev: sudo apt install libasound2-dev)
-rodio = { version = "0.19", default-features = false, features = ["symphonia-all"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
 stream-download = { version = "0.8", features = ["reqwest-rustls"] }
 
 # HLS streaming
