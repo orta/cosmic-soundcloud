@@ -44,6 +44,7 @@ struct ArtistView: View {
 
 private struct ArtistHeader: View {
     let model: ArtistModel
+    @Environment(AppModel.self) private var app
 
     var body: some View {
         HStack(spacing: 18) {
@@ -62,6 +63,13 @@ private struct ArtistHeader: View {
                                 Label("SoundCloud", systemImage: "arrow.up.right.square")
                             }
                         }
+                        Button {
+                            app.askClaude(.artists, about: model.name)
+                        } label: {
+                            Label("Similar Artists", systemImage: "wand.and.stars")
+                        }
+                        .buttonStyle(.link)
+                        .help("Ask Claude for artists like \(model.name)")
                     }
                 } else if let error = model.errorMessage {
                     Text(error).foregroundStyle(.secondary)
@@ -107,6 +115,14 @@ private struct ArtistAlbums: View {
                                 isLoading: app.loadingCollectionID == album.id
                             ) {
                                 app.playCollection(id: album.id)
+                            }
+                            .contextMenu {
+                                Button("Play") { app.playCollection(id: album.id) }
+                                Button("Ask Claude for Similar Albums") { app.askClaude(.albums, about: album.claudeSeed) }
+                                if let permalink = album.permalinkUrl {
+                                    Divider()
+                                    Button("Open on SoundCloud") { openOnSoundCloud(permalink) }
+                                }
                             }
                         }
                     }

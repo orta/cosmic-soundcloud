@@ -10,6 +10,7 @@ enum SidebarItem: Hashable {
     case history
     case search
     case recommendations
+    case claude
     case artist(UInt64)
 }
 
@@ -62,6 +63,7 @@ final class AppModel {
     /// Tracks known to be liked: the loaded pages of likes plus likes made in this session.
     private(set) var likedTrackIDs: Set<UInt64> = []
     let search = SearchModel()
+    let claude = ClaudeModel()
     /// Album or playlist whose tracks are being fetched before playing.
     private(set) var loadingCollectionID: UInt64?
     @ObservationIgnored private var artists: [UInt64: ArtistModel] = [:]
@@ -120,6 +122,7 @@ final class AppModel {
         likedTrackIDs = []
         artists = [:]
         search.reset()
+        claude.reset()
         selection = .home
         showQueue = false
         auth = .signedOut
@@ -236,6 +239,21 @@ final class AppModel {
     func submitSearch() {
         guard let client else { return }
         search.submit(client: client)
+    }
+
+    // MARK: Claude
+
+    /// Ask Claude the question on the Claude page.
+    func askClaude() {
+        guard let client else { return }
+        claude.ask(client: client, likes: likes.items)
+    }
+
+    /// Open the Claude page and ask for more like `seed`, e.g. songs like a track.
+    func askClaude(_ mode: ClaudeMode, about seed: String) {
+        guard let client else { return }
+        selection = .claude
+        claude.ask(mode, about: seed, client: client, likes: likes.items)
     }
 
     // MARK: Playing

@@ -14,6 +14,6 @@ crate-type = ["staticlib", "cdylib", "lib"]
 
 [dependencies]
 soundcloud-core = { path = "../soundcloud-core" }
-tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync", "macros"] }
 # Must match the version used by crates/uniffi-bindgen
 uniffi = "0.32"

@@ -76,6 +76,8 @@ private struct NavigationMenuItems: View {
                 .keyboardShortcut("3")
             Button("Recommendations") { app.selection = .recommendations }
                 .keyboardShortcut("4")
+            Button("Claude") { app.selection = .claude }
+                .keyboardShortcut("5")
             Button("Search") { app.focusSearch() }
                 .keyboardShortcut("f")
         }

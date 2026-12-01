@@ -403,6 +403,46 @@ impl SoundCloudClient {
         Ok((results.collection, results.next_href))
     }
 
+    /// Search for tracks (first page only)
+    pub async fn search_tracks(&self, query: &str) -> Result<Vec<Track>, ApiError> {
+        let encoded_query = urlencoding::encode(query);
+        let url = self.url_with_client_id(&format!("/search/tracks?q={encoded_query}&limit=20"));
+
+        let response = self
+            .http
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await?;
+
+        if response.status() == 401 {
+            return Err(ApiError::Unauthorized);
+        }
+
+        let results: TracksResponse = response.error_for_status()?.json().await?;
+        Ok(results.collection)
+    }
+
+    /// Search for albums, EPs and singles (first page only)
+    pub async fn search_albums(&self, query: &str) -> Result<Vec<Album>, ApiError> {
+        let encoded_query = urlencoding::encode(query);
+        let url = self.url_with_client_id(&format!("/search/albums?q={encoded_query}&limit=20"));
+
+        let response = self
+            .http
+            .get(&url)
+            .header("Authorization", self.auth_header())
+            .send()
+            .await?;
+
+        if response.status() == 401 {
+            return Err(ApiError::Unauthorized);
+        }
+
+        let results: AlbumsResponse = response.error_for_status()?.json().await?;
+        Ok(results.collection)
+    }
+
     /// Get recommended/featured playlists (uses the mixed selections endpoint)
     pub async fn get_recommendations(&self) -> Result<Vec<Playlist>, ApiError> {
         // Use the discover/sets endpoint which returns curated playlists

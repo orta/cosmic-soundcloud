@@ -4,8 +4,9 @@
 //!
 //! The records here mirror the core types field-for-field so that `soundcloud-core` itself
 //! needs no FFI dependency. Swift sees them as plain value types (`Track`, `User`, ...),
-//! [`SoundCloudClient`] as a class with `async throws` methods, and [`PlaybackController`]
-//! as a class that reports back through the [`PlayerObserver`] protocol.
+//! [`SoundCloudClient`] as a class with `async throws` methods, [`PlaybackController`]
+//! as a class that reports back through the [`PlayerObserver`] protocol, and
+//! [`ClaudeQuestion`] as a cancellable request for recommendations from `claude -p`.
 //!
 //! Everything asynchronous runs on one shared Tokio runtime (reqwest needs a Tokio reactor);
 //! Swift awaits the results from its own executor.
@@ -19,7 +20,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 uniffi::setup_scaffolding!();
 
@@ -59,6 +60,10 @@ pub enum CoreError {
     Decode { message: String },
     /// The track has no playable stream
     NoStream,
+    /// Asking Claude failed (not installed, not signed in, a bad answer, ...)
+    Claude { message: String },
+    /// The request was cancelled
+    Cancelled,
     Internal { message: String },
 }
 
@@ -70,6 +75,8 @@ impl fmt::Display for CoreError {
             Self::Network { message } => write!(f, "Couldn't reach SoundCloud: {message}"),
             Self::Decode { message } => write!(f, "Unexpected response from SoundCloud: {message}"),
             Self::NoStream => write!(f, "This track has no playable stream."),
+            Self::Claude { message } => write!(f, "{message}"),
+            Self::Cancelled => write!(f, "Cancelled."),
             Self::Internal { message } => write!(f, "Internal error: {message}"),
         }
     }
@@ -88,6 +95,12 @@ impl From<sc::api::ApiError> for CoreError {
             ApiError::Unauthorized => Self::Unauthorized,
             ApiError::NotFound => Self::NotFound,
         }
+    }
+}
+
+impl From<sc::claude::ClaudeError> for CoreError {
+    fn from(error: sc::claude::ClaudeError) -> Self {
+        Self::Claude { message: error.to_string() }
     }
 }
 
@@ -186,6 +199,49 @@ pub struct TrackPage {
 pub struct UserPage {
     pub users: Vec<User>,
     pub next_href: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RecommendationKind {
+    Track,
+    Album,
+    Artist,
+}
+
+/// Something Claude recommends. Find it on SoundCloud with [`SoundCloudClient::find_track`],
+/// [`SoundCloudClient::find_album`] or [`SoundCloudClient::find_artist`].
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Recommendation {
+    pub kind: RecommendationKind,
+    pub artist: String,
+    /// Song or album title; `None` for an artist
+    pub title: Option<String>,
+    /// Release year of a song or album
+    pub year: Option<u32>,
+    /// One or two sentences on why
+    pub reason: String,
+}
+
+/// What to ask Claude for
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum ClaudeAsk {
+    /// Anything at all; Claude mixes songs, albums and artists
+    Freeform { prompt: String },
+    /// Songs like this one, e.g. "I Made It by Beartooth"
+    Track { track: String },
+    /// Albums like this one, e.g. "Disease by Beartooth"
+    Album { album: String },
+    /// Artists like this one
+    Artist { artist: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ClaudeRequest {
+    pub ask: ClaudeAsk,
+    /// A twist on the question, e.g. "someone modern"
+    pub modifier: Option<String>,
+    /// Tracks the listener likes, as "artist – title", to steer towards their taste
+    pub likes: Vec<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -317,6 +373,40 @@ impl From<sc::api::Playlist> for Playlist {
     }
 }
 
+impl From<sc::claude::Kind> for RecommendationKind {
+    fn from(kind: sc::claude::Kind) -> Self {
+        use sc::claude::Kind;
+        match kind {
+            Kind::Track => Self::Track,
+            Kind::Album => Self::Album,
+            Kind::Artist => Self::Artist,
+        }
+    }
+}
+
+impl From<sc::claude::Recommendation> for Recommendation {
+    fn from(r: sc::claude::Recommendation) -> Self {
+        Self { kind: r.kind.into(), artist: r.artist, title: r.title, year: r.year, reason: r.reason }
+    }
+}
+
+impl From<ClaudeAsk> for sc::claude::Ask {
+    fn from(ask: ClaudeAsk) -> Self {
+        match ask {
+            ClaudeAsk::Freeform { prompt } => Self::Freeform(prompt),
+            ClaudeAsk::Track { track } => Self::Track(track),
+            ClaudeAsk::Album { album } => Self::Album(album),
+            ClaudeAsk::Artist { artist } => Self::Artist(artist),
+        }
+    }
+}
+
+impl From<ClaudeRequest> for sc::claude::Request {
+    fn from(r: ClaudeRequest) -> Self {
+        Self { ask: r.ask.into(), modifier: r.modifier, likes: r.likes }
+    }
+}
+
 impl From<RockskyCredentials> for sc::playback::RockskyCredentials {
     fn from(c: RockskyCredentials) -> Self {
         Self { api_key: c.api_key, shared_secret: c.shared_secret, session_key: c.session_key }
@@ -422,6 +512,73 @@ impl SoundCloudClient {
     pub async fn recommendations(&self) -> Result<Vec<Playlist>, CoreError> {
         let client = self.inner.clone();
         on_runtime(async move { Ok(into_vec(client.get_recommendations().await?)) }).await
+    }
+
+    /// The SoundCloud upload of `title` by `artist`, skipping covers and remixes.
+    /// `None` when nothing matches well.
+    pub async fn find_track(&self, artist: String, title: String) -> Result<Option<Track>, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(sc::matching::find_track(&client, &artist, &title).await?.map(Into::into)) }).await
+    }
+
+    /// The album, EP or single `title` by `artist`. `None` when nothing matches well.
+    pub async fn find_album(&self, artist: String, title: String) -> Result<Option<Album>, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(sc::matching::find_album(&client, &artist, &title).await?.map(Into::into)) }).await
+    }
+
+    /// The SoundCloud account for an artist. `None` when nothing matches well.
+    pub async fn find_artist(&self, name: String) -> Result<Option<User>, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(sc::matching::find_artist(&client, &name).await?.map(Into::into)) }).await
+    }
+}
+
+// === Claude ===
+
+/// Where the `claude` CLI is, or `None` when Claude Code isn't installed.
+#[uniffi::export]
+pub fn claude_cli_path() -> Option<String> {
+    sc::claude::find_cli().map(|path| path.display().to_string())
+}
+
+/// One request for recommendations, answered by running `claude -p`.
+///
+/// Swift task cancellation doesn't reach Rust, so call [`ClaudeQuestion::cancel`] to stop
+/// a question: it ends the `claude` process.
+#[derive(uniffi::Object)]
+pub struct ClaudeQuestion {
+    request: sc::claude::Request,
+    cancelled: watch::Sender<bool>,
+}
+
+#[uniffi::export]
+impl ClaudeQuestion {
+    #[uniffi::constructor]
+    pub fn new(request: ClaudeRequest) -> Arc<Self> {
+        Arc::new(Self { request: request.into(), cancelled: watch::Sender::new(false) })
+    }
+
+    /// Ask Claude, which usually takes 10 to 20 seconds. Throws `Cancelled` once
+    /// [`cancel`](Self::cancel) is called.
+    pub async fn answer(&self) -> Result<Vec<Recommendation>, CoreError> {
+        let request = self.request.clone();
+        let mut cancelled = self.cancelled.subscribe();
+        on_runtime(async move {
+            tokio::select! {
+                // Check for cancellation first, so a cancelled question never starts `claude`
+                biased;
+                _ = cancelled.wait_for(|cancelled| *cancelled) => Err(CoreError::Cancelled),
+                // Dropping this future kills the `claude` process
+                result = sc::claude::recommend(&request) => Ok(into_vec(result?)),
+            }
+        })
+        .await
+    }
+
+    /// Stop the question, now or as soon as it's asked.
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
     }
 }
 

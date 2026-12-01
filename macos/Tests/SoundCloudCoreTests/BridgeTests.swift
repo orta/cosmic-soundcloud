@@ -98,6 +98,28 @@ private func makeTrack(id: UInt64) -> Track {
     #expect(CoreError.Network(message: "offline").localizedDescription == "Couldn't reach SoundCloud: offline")
 }
 
+@Test func cancelledClaudeQuestionThrowsWithoutAskingClaude() async {
+    let question = ClaudeQuestion(request: ClaudeRequest(
+        ask: .artist(artist: "Beartooth"),
+        modifier: "someone modern",
+        likes: []
+    ))
+    question.cancel()
+    await #expect(throws: CoreError.Cancelled) {
+        _ = try await question.answer()
+    }
+}
+
+/// Runs the real `claude` CLI, so it only runs when CLAUDE_TESTS is set.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["CLAUDE_TESTS"] != nil))
+func claudeRecommendsArtists() async throws {
+    #expect(claudeCliPath() != nil)
+    let question = ClaudeQuestion(request: ClaudeRequest(ask: .artist(artist: "Beartooth"), modifier: nil, likes: []))
+    let recommendations = try await question.answer()
+    #expect(!recommendations.isEmpty)
+    #expect(recommendations.allSatisfy { $0.kind == .artist && $0.title == nil })
+}
+
 /// Hits the real API, so it only runs when SOUNDCLOUD_NETWORK_TESTS is set.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SOUNDCLOUD_NETWORK_TESTS"] != nil))
 func invalidTokenIsRejectedAsUnauthorized() async {

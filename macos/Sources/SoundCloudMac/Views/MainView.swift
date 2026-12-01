@@ -49,6 +49,7 @@ private struct SidebarView: View {
             Section("Discover") {
                 Label("Search", systemImage: "magnifyingglass").tag(SidebarItem.search)
                 Label("Recommendations", systemImage: "sparkles").tag(SidebarItem.recommendations)
+                Label("Claude", systemImage: "wand.and.stars").tag(SidebarItem.claude)
             }
             if !app.recentArtists.isEmpty {
                 Section("Recent Artists") {
@@ -87,6 +88,8 @@ private struct DetailView: View {
                 SearchView()
             case .recommendations:
                 RecommendationsView()
+            case .claude:
+                ClaudeView()
             case let .artist(id):
                 if let model = app.artistModel(for: id) {
                     ArtistView(model: model).id(id)

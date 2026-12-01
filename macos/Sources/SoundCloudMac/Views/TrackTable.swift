@@ -133,6 +133,10 @@ struct TrackMenuItems: View {
         Button("Play", action: play)
         Button(app.isLiked(track) ? "Unlike" : "Like") { app.toggleLike(track) }
         Button("Go to \(track.user.username)") { app.showArtist(track.user) }
+        Menu("Ask Claude") {
+            Button("Similar Songs") { app.askClaude(.songs, about: track.claudeSeed) }
+            Button("Similar Artists") { app.askClaude(.artists, about: track.user.username) }
+        }
         if let permalink = track.permalinkUrl {
             Divider()
             Button("Open on SoundCloud") { openOnSoundCloud(permalink) }

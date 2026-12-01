@@ -32,6 +32,10 @@ SOUNDCLOUD_NETWORK_TESTS=1 swift test      # also checks a real API call
 
 # Real playback through AVPlayer at volume 0. Include a DRM-only track ID to exercise FairPlay.
 SOUNDCLOUD_TOKEN=<oauth token> SOUNDCLOUD_TRACK_IDS=2385490077,223418652 swift test
+
+# Ask the real Claude Code CLI (needs it installed and signed in; uses your Claude quota)
+cargo test -p soundcloud-core -- --ignored claude
+CLAUDE_TESTS=1 swift test
 ```
 
 ## Signing In
@@ -45,6 +49,17 @@ Like the COSMIC app, this uses the OAuth token from a logged-in browser session:
 The app stores the token in your login keychain (service `com.github.orta.soundcloud-mac`). Rocksky credentials, set under Settings → Scrobbling, are stored there too.
 
 By default builds are ad-hoc signed. macOS sees each rebuild as a new app, so the keychain asks for access again every time. To stop that, sign with a certificate you already have. List them with `security find-identity -v -p codesigning`, and put the name or SHA-1 hash of one in `macos/.sign-identity` (git-ignored), or set `SIGN_IDENTITY`. An Apple Development certificate works. Choose "Always Allow" once after switching, and the keychain won't ask again after rebuilds.
+
+## Claude Recommendations
+
+The Claude page (⌘5) asks [Claude Code](https://claude.com/claude-code) for recommendations by running `claude -p` with your own Claude sign-in, so Claude Code needs to be installed and signed in. Then each recommendation is found on SoundCloud so you can play it.
+
+- **Anything** takes a free-form request, and Claude mixes songs, albums and artists.
+- **Similar Songs**, **Similar Albums** and **Similar Artists** take a song, album or artist and recommend more like it. These are also in track context menus (Ask Claude), on artist pages and in album context menus.
+- A **twist** steers the picks, for example "someone modern" or "lesser known".
+- **Consider my likes** sends your most recently liked tracks along, so Claude can match your taste and skip what you know.
+
+The CLI runs with no tools and no MCP servers, and saves no session. Answers take about 10 seconds. If no good match turns up on SoundCloud, the row links to soundcloud.com's own search instead.
 
 ## How It Fits Together
 
@@ -86,6 +101,7 @@ SwiftUI views ──► AppModel / PlayerModel (@Observable, main actor)
 - Library, Likes and History are sidebar items rather than tabs. The placeholder tabs (Playlists, Albums, Stations, Following) aren't there.
 - The volume slider sets the app's volume rather than the system volume.
 - Rocksky credentials live in the keychain instead of a config file.
+- There's a Claude page for recommendations. Its logic is in the core (`claude`, `matching`), so the COSMIC app could add one too.
 - Repeat (off/all/one) is available from the player bar and the Controls menu.
 - Tracks are scrobbled once they actually start playing, rather than when they're requested.
 
