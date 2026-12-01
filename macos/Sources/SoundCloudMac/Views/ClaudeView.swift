@@ -329,6 +329,10 @@ private struct PickRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 2)
                 matchNote
+                if let starterTitle = rec.starterAlbum {
+                    StarterAlbumRow(title: starterTitle, match: pick.starter)
+                        .padding(.top, 4)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -457,6 +461,9 @@ private struct PickRow: View {
             Divider()
         case let .artist(user):
             Button("View Artist") { app.showArtist(user) }
+            if case let .found(album) = pick.starter {
+                Button("Play \(album.title)") { app.playCollection(id: album.id) }
+            }
             Divider()
         case .searching, .notFound, .failed:
             EmptyView()
@@ -489,6 +496,60 @@ private struct PickRow: View {
         let tracks = answer.tracks
         let index = tracks.firstIndex { $0.id == track.id } ?? 0
         app.player.play(tracks, startingAt: index)
+    }
+}
+
+/// The fan-favourite album Claude suggests starting an artist with, playable once it's
+/// found on SoundCloud.
+private struct StarterAlbumRow: View {
+    let title: String
+    let match: ClaudePick.StarterMatch?
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ArtworkView(url: artworkURL(album?.artworkUrl, size: .small), placeholder: "square.stack")
+                .frame(width: 32, height: 32)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Start with")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(title)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                    .help(title)
+            }
+            status
+        }
+    }
+
+    private var album: Album? {
+        if case let .found(album) = match { album } else { nil }
+    }
+
+    @ViewBuilder private var status: some View {
+        switch match {
+        case let .found(album):
+            Button {
+                app.playCollection(id: album.id)
+            } label: {
+                if app.loadingCollectionID == album.id {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(Color.soundCloud)
+                }
+            }
+            .buttonStyle(.borderless)
+            .help("Play \(album.title)")
+        case .searching, nil:
+            ProgressView().controlSize(.mini)
+        case .notFound:
+            Text("Not on SoundCloud")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
     }
 }
 

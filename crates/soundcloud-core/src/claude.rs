@@ -36,7 +36,9 @@ fit it.
 - Write each reason as one or two short sentences: what it shares with the request, and \
 what sets it apart. Be specific about the sound. No generic praise.
 - Give the release year of songs and albums when you know it. Leave out the title and \
-year for artists.";
+year for artists.
+- For each artist, give a fan-favourite album that's a good place to start, as \
+starter_album.";
 
 /// What kind of thing to recommend
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -104,6 +106,9 @@ pub struct Recommendation {
     #[serde(default)]
     pub year: Option<u32>,
     pub reason: String,
+    /// For an artist: a fan-favourite album to start with
+    #[serde(default)]
+    pub starter_album: Option<String>,
 }
 
 #[derive(Debug)]
@@ -264,15 +269,17 @@ fn prompt(request: &Request) -> String {
 }
 
 /// JSON schema for the answer. A specific `kind` is the only kind allowed, and makes
-/// `title` required for tracks and albums.
+/// `title` required for tracks and albums, or `starter_album` for artists.
 fn schema(kind: Option<Kind>) -> serde_json::Value {
     let kinds: Vec<&str> = match kind {
         Some(kind) => vec![kind.as_str()],
         None => vec!["track", "album", "artist"],
     };
     let mut required = vec!["kind", "artist", "reason"];
-    if matches!(kind, Some(Kind::Track | Kind::Album)) {
-        required.push("title");
+    match kind {
+        Some(Kind::Track | Kind::Album) => required.push("title"),
+        Some(Kind::Artist) => required.push("starter_album"),
+        None => {}
     }
 
     serde_json::json!({
@@ -287,7 +294,11 @@ fn schema(kind: Option<Kind>) -> serde_json::Value {
                         "artist": { "type": "string", "description": "The artist's name as credited" },
                         "title": { "type": "string", "description": "Song or album title, without annotations. Omit for artists." },
                         "year": { "type": "integer", "description": "Release year of a song or album" },
-                        "reason": { "type": "string", "description": "One or two short sentences" }
+                        "reason": { "type": "string", "description": "One or two short sentences" },
+                        "starter_album": {
+                            "type": "string",
+                            "description": "For artists: a fan-favourite album to start with, titled exactly. Omit for songs and albums."
+                        }
                     },
                     "required": required,
                     "additionalProperties": false
@@ -339,9 +350,12 @@ fn parse_output(stdout: &str, kind: Option<Kind>) -> Result<Vec<Recommendation>,
             rec.artist = rec.artist.trim().to_string();
             rec.title = non_blank(rec.title.as_deref()).map(str::to_string);
             rec.reason = rec.reason.trim().to_string();
+            rec.starter_album = non_blank(rec.starter_album.as_deref()).map(str::to_string);
             if rec.kind == Kind::Artist {
                 rec.title = None;
                 rec.year = None;
+            } else {
+                rec.starter_album = None;
             }
             let usable = !rec.artist.is_empty()
                 && (rec.kind == Kind::Artist || rec.title.is_some())
@@ -392,18 +406,22 @@ mod tests {
         schema(kind)["properties"]["recommendations"]["items"].clone()
     }
 
-    fn requires_title(kind: Option<Kind>) -> bool {
-        item_schema(kind)["required"].as_array().unwrap().contains(&"title".into())
+    fn requires(kind: Option<Kind>, field: &str) -> bool {
+        item_schema(kind)["required"].as_array().unwrap().contains(&field.into())
     }
 
     #[test]
     fn schema_limits_kind_for_structured_asks() {
         assert_eq!(item_schema(Some(Kind::Album))["properties"]["kind"]["enum"], serde_json::json!(["album"]));
         assert_eq!(item_schema(None)["properties"]["kind"]["enum"], serde_json::json!(["track", "album", "artist"]));
-        assert!(requires_title(Some(Kind::Track)));
-        assert!(requires_title(Some(Kind::Album)));
-        assert!(!requires_title(Some(Kind::Artist)));
-        assert!(!requires_title(None));
+        assert!(requires(Some(Kind::Track), "title"));
+        assert!(requires(Some(Kind::Album), "title"));
+        assert!(!requires(Some(Kind::Artist), "title"));
+        assert!(!requires(None, "title"));
+        // Asking for artists means each one comes with an album to start with
+        assert!(requires(Some(Kind::Artist), "starter_album"));
+        assert!(!requires(Some(Kind::Track), "starter_album"));
+        assert!(!requires(None, "starter_album"));
     }
 
     // Shape of a real `claude -p --output-format json --json-schema ...` result
@@ -411,8 +429,8 @@ mod tests {
     fn parses_structured_output() {
         let stdout = r#"{"type":"result","subtype":"success","is_error":false,"result":"{}",
             "structured_output":{"recommendations":[
-                {"kind":"artist","artist":" Polaris ","title":"","reason":"Australian metalcore."},
-                {"kind":"track","artist":"Wage War","title":"Manic","year":2021,"reason":"Big hooks."},
+                {"kind":"artist","artist":" Polaris ","title":"","reason":"Australian metalcore.","starter_album":" The Mortal Coil "},
+                {"kind":"track","artist":"Wage War","title":"Manic","year":2021,"reason":"Big hooks.","starter_album":"Deadweight"},
                 {"kind":"album","artist":"Nobody","reason":"No title, so unusable."},
                 {"kind":"artist","artist":"  ","reason":"No name."}
             ]}}"#;
@@ -424,9 +442,12 @@ mod tests {
             title: None,
             year: None,
             reason: "Australian metalcore.".into(),
+            starter_album: Some("The Mortal Coil".into()),
         });
         assert_eq!(recs[1].title.as_deref(), Some("Manic"));
         assert_eq!(recs[1].year, Some(2021));
+        // Only artists have a starter album
+        assert_eq!(recs[1].starter_album, None);
     }
 
     #[test]

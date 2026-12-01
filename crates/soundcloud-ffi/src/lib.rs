@@ -220,6 +220,8 @@ pub struct Recommendation {
     pub year: Option<u32>,
     /// One or two sentences on why
     pub reason: String,
+    /// For an artist: a fan-favourite album to start with
+    pub starter_album: Option<String>,
 }
 
 /// What to ask Claude for
@@ -386,7 +388,14 @@ impl From<sc::claude::Kind> for RecommendationKind {
 
 impl From<sc::claude::Recommendation> for Recommendation {
     fn from(r: sc::claude::Recommendation) -> Self {
-        Self { kind: r.kind.into(), artist: r.artist, title: r.title, year: r.year, reason: r.reason }
+        Self {
+            kind: r.kind.into(),
+            artist: r.artist,
+            title: r.title,
+            year: r.year,
+            reason: r.reason,
+            starter_album: r.starter_album,
+        }
     }
 }
 

@@ -81,9 +81,18 @@ final class ClaudePick: Identifiable {
         case failed(String)
     }
 
+    /// The album to start an artist with, as found on SoundCloud
+    enum StarterMatch {
+        case searching
+        case found(Album)
+        case notFound
+    }
+
     let id = UUID()
     let recommendation: Recommendation
     private(set) var match: Match = .searching
+    /// `nil` unless Claude named an album to start with
+    private(set) var starter: StarterMatch?
     @ObservationIgnored private let client: SoundCloudClient
 
     init(_ recommendation: Recommendation, client: SoundCloudClient) {
@@ -116,7 +125,22 @@ final class ClaudePick: Identifiable {
         return components?.url
     }
 
+    /// Find the recommendation, and any album to start with, on SoundCloud.
     func find() async {
+        async let starter: Void = findStarterAlbum()
+        await findMatch()
+        await starter
+    }
+
+    private func findStarterAlbum() async {
+        guard let title = recommendation.starterAlbum else { return }
+        starter = .searching
+        // A missing starter album doesn't stop the artist being found, so errors count as not found
+        let album = try? await client.findAlbum(artist: recommendation.artist, title: title)
+        starter = album.map(StarterMatch.found) ?? .notFound
+    }
+
+    private func findMatch() async {
         match = .searching
         let rec = recommendation
         do {

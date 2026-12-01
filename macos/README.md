@@ -56,6 +56,7 @@ The Claude page (⌘5) asks [Claude Code](https://claude.com/claude-code) for re
 
 - **Anything** takes a free-form request, and Claude mixes songs, albums and artists.
 - **Similar Songs**, **Similar Albums** and **Similar Artists** take a song, album or artist and recommend more like it. These are also in track context menus (Ask Claude), on artist pages and in album context menus.
+- Each recommended artist comes with a fan-favourite album to start with, which you can play straight from the list.
 - A **twist** steers the picks, for example "someone modern" or "lesser known".
 - **Consider my likes** sends your most recently liked tracks along, so Claude can match your taste and skip what you know.
 

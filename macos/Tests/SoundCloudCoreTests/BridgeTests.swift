@@ -118,6 +118,7 @@ func claudeRecommendsArtists() async throws {
     let recommendations = try await question.answer()
     #expect(!recommendations.isEmpty)
     #expect(recommendations.allSatisfy { $0.kind == .artist && $0.title == nil })
+    #expect(recommendations.allSatisfy { $0.starterAlbum?.isEmpty == false }, "\(recommendations)")
 }
 
 /// Hits the real API, so it only runs when SOUNDCLOUD_NETWORK_TESTS is set.
