@@ -164,7 +164,9 @@ struct SearchView: View {
             .padding(16)
 
             Divider()
+            // Fill the rest of the page, so the field stays at the top
             results
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("Search")
         .onAppear { fieldFocused = true }
