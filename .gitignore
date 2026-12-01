@@ -20,6 +20,8 @@ macos/.swiftpm/
 macos/build/
 macos/Frameworks/
 macos/Sources/SoundCloudCore/SoundCloudCore.swift
+# Your code-signing certificate for bundle.sh
+macos/.sign-identity
 
 # Claude Code worktrees
 .claude/worktrees/

@@ -44,7 +44,7 @@ Like the COSMIC app, this uses the OAuth token from a logged-in browser session:
 
 The app stores the token in your login keychain (service `com.github.orta.soundcloud-mac`). Rocksky credentials, set under Settings → Scrobbling, are stored there too.
 
-Builds are only ad-hoc signed, so macOS may ask again for keychain access after a rebuild. Choose "Always Allow".
+By default builds are ad-hoc signed. macOS sees each rebuild as a new app, so the keychain asks for access again every time. To stop that, sign with a certificate you already have. List them with `security find-identity -v -p codesigning`, and put the name or SHA-1 hash of one in `macos/.sign-identity` (git-ignored), or set `SIGN_IDENTITY`. An Apple Development certificate works. Choose "Always Allow" once after switching, and the keychain won't ask again after rebuilds.
 
 ## How It Fits Together
 

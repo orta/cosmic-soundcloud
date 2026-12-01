@@ -2,12 +2,17 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 # Build "macos/build/SoundCloud for Mac.app": the Rust core, the SwiftUI app, and the
-# bundle around them, ad-hoc signed so it runs on this Mac.
+# bundle around them, signed so it runs on this Mac.
 #
 # Usage: macos/scripts/bundle.sh [--debug] [--universal] [--skip-core]
 #   --debug      debug builds of both Rust and Swift
 #   --universal  Apple silicon + Intel
 #   --skip-core  reuse the last Rust build (after Swift-only changes)
+#
+# Set SIGN_IDENTITY to a code-signing certificate's name or SHA-1 hash (see `security
+# find-identity -v -p codesigning`) to stop the keychain asking again after every rebuild,
+# or put it in macos/.sign-identity (git-ignored). Without one the app is ad-hoc signed,
+# and macOS treats each build as a new app.
 set -euo pipefail
 
 MACOS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -45,9 +50,19 @@ cp "$BIN_DIR/SoundCloudMac" "$APP/Contents/MacOS/SoundCloudMac"
 sed "s/__VERSION__/$VERSION/g" "$MACOS_DIR/Resources/Info.plist" > "$APP/Contents/Info.plist"
 cp "$MACOS_DIR/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
-# Ad-hoc signature: enough to run locally. Distributing to other Macs needs a Developer ID
-# signature and notarization.
-codesign --force --sign - --timestamp=none "$APP"
+# The keychain remembers "Always Allow" for an app's signing identity. An ad-hoc signature
+# ("-") is different for every build, so the keychain asks again; a certificate keeps the
+# identity the same. Distributing to other Macs also needs notarization.
+if [[ -z ${SIGN_IDENTITY:-} && -f "$MACOS_DIR/.sign-identity" ]]; then
+  SIGN_IDENTITY="$(sed -n '1s/^[[:space:]]*//; 1s/[[:space:]]*$//p' "$MACOS_DIR/.sign-identity")"
+fi
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+if [[ $SIGN_IDENTITY == - ]]; then
+  echo "==> Signing ad-hoc (set SIGN_IDENTITY to stop keychain prompts after rebuilds)"
+else
+  echo "==> Signing as $SIGN_IDENTITY"
+fi
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP"
 
 echo "==> Built $APP"
 echo "    Run it with: open \"$APP\""
