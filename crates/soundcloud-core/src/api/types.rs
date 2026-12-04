@@ -254,13 +254,6 @@ pub struct Playlist {
     pub permalink_url: Option<String>,
 }
 
-/// Search results for users
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct UsersSearchResponse {
-    pub collection: Vec<User>,
-    pub next_href: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

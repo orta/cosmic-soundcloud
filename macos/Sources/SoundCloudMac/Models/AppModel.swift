@@ -332,28 +332,50 @@ final class AppModel {
     }
 }
 
+enum SearchScope: String, CaseIterable, Identifiable {
+    case tracks = "Tracks"
+    case albums = "Albums"
+    case artists = "Artists"
+
+    var id: Self { self }
+}
+
 /// The search page's query and results, kept while navigating elsewhere.
 @MainActor @Observable
 final class SearchModel {
     var query = ""
+    var scope = SearchScope.tracks
     private(set) var submittedQuery = ""
-    private(set) var results: Feed<User>?
+    /// Results for the submitted query in each scope. Each loads when it's first shown.
+    private(set) var tracks: Feed<Track>?
+    private(set) var albums: Feed<Album>?
+    private(set) var artists: Feed<User>?
+
+    var hasSubmitted: Bool { tracks != nil }
 
     func submit(client: SoundCloudClient) {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
         submittedQuery = query
-        let feed = Feed<User> { next in
+        tracks = Feed { next in
+            let page = try await client.searchTracks(query: query, nextHref: next)
+            return (page.tracks, page.nextHref)
+        }
+        albums = Feed { next in
+            let page = try await client.searchAlbums(query: query, nextHref: next)
+            return (page.albums, page.nextHref)
+        }
+        artists = Feed { next in
             let page = try await client.searchUsers(query: query, nextHref: next)
             return (page.users, page.nextHref)
         }
-        results = feed
-        Task { await feed.loadIfNeeded() }
     }
 
     func reset() {
         query = ""
         submittedQuery = ""
-        results = nil
+        tracks = nil
+        albums = nil
+        artists = nil
     }
 }

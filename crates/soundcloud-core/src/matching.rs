@@ -22,13 +22,13 @@ const ALTERNATE_TAKES: &[&str] = &["live", "acoustic", "demo"];
 
 /// The SoundCloud upload of `title` by `artist`, or `None` when nothing matches well.
 pub async fn find_track(client: &SoundCloudClient, artist: &str, title: &str) -> Result<Option<Track>, ApiError> {
-    let tracks = client.search_tracks(&format!("{artist} {title}")).await?;
+    let (tracks, _) = client.search_tracks(&format!("{artist} {title}"), None).await?;
     Ok(best_track(&tracks, artist, title).cloned())
 }
 
 /// The album, EP or single `title` by `artist`, or `None` when nothing matches well.
 pub async fn find_album(client: &SoundCloudClient, artist: &str, title: &str) -> Result<Option<Album>, ApiError> {
-    let albums = client.search_albums(&format!("{artist} {title}")).await?;
+    let (albums, _) = client.search_albums(&format!("{artist} {title}"), None).await?;
     Ok(best_album(&albums, artist, title).cloned())
 }
 

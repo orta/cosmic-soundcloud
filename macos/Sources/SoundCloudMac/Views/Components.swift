@@ -228,3 +228,24 @@ struct LoadErrorView: View {
         }
     }
 }
+
+/// Context menu actions for an album.
+struct AlbumMenuItems: View {
+    let album: Album
+    /// Offer to go to the artist, where the album isn't already on their page
+    var showsArtist = false
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        Button("Play") { app.playCollection(id: album.id) }
+        Divider()
+        if showsArtist {
+            Button("Go to \(album.user.username)") { app.showArtist(album.user) }
+        }
+        Button("Ask Claude for Similar Albums") { app.askClaude(.albums, about: album.claudeSeed) }
+        if let permalink = album.permalinkUrl {
+            Divider()
+            Button("Open on SoundCloud") { openOnSoundCloud(permalink) }
+        }
+    }
+}

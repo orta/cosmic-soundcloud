@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use reqwest::{Client, StatusCode};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::fmt;
 use std::sync::Arc;
 
@@ -8,7 +10,7 @@ use super::session::{Session, SessionListener, SessionTokens};
 
 use super::types::{
     Album, AlbumsResponse, LikesResponse, OfficialStreams, Playlist, Stream, StreamUrlResponse, Track, Transcoding,
-    TracksResponse, User, UsersSearchResponse,
+    TracksResponse, User,
 };
 
 const SOUNDCLOUD_API_V2: &str = "https://api-v2.soundcloud.com";
@@ -126,6 +128,38 @@ impl SoundCloudClient {
     fn rejected(&self) -> ApiError {
         self.session.reject();
         ApiError::Unauthorized
+    }
+
+    /// GET an api-v2 URL with the sign-in, and parse the JSON it returns
+    async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, ApiError> {
+        let response = self
+            .http
+            .get(url)
+            .header("Authorization", self.auth_header().await?)
+            .send()
+            .await?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED => Err(self.rejected()),
+            StatusCode::NOT_FOUND => Err(ApiError::NotFound),
+            _ => Ok(response.error_for_status()?.json().await?),
+        }
+    }
+
+    /// One page of a list: the first from `endpoint`, later ones from the `next_href` the
+    /// previous page gave. `endpoint` should ask for `linked_partitioning=1`.
+    async fn get_page<T: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        next_href: Option<&str>,
+    ) -> Result<(Vec<T>, Option<String>), ApiError> {
+        #[derive(Deserialize)]
+        struct Page<T> {
+            collection: Vec<T>,
+            next_href: Option<String>,
+        }
+        let url = next_href.map_or_else(|| self.url_with_client_id(endpoint), str::to_string);
+        let page: Page<T> = self.get_json(&url).await?;
+        Ok((page.collection, page.next_href))
     }
 
     /// Build URL with client_id parameter
@@ -415,69 +449,31 @@ impl SoundCloudClient {
         query: &str,
         next_href: Option<&str>,
     ) -> Result<(Vec<User>, Option<String>), ApiError> {
-        let url = match next_href {
-            Some(href) => href.to_string(),
-            None => {
-                let encoded_query = urlencoding::encode(query);
-                self.url_with_client_id(&format!(
-                    "/search/users?q={encoded_query}&limit=24&linked_partitioning=1"
-                ))
-            }
-        };
-
-        let response = self
-            .http
-            .get(&url)
-            .header("Authorization", self.auth_header().await?)
-            .send()
-            .await?;
-
-        if response.status() == 401 {
-            return Err(self.rejected());
-        }
-
-        let results: UsersSearchResponse = response.json().await?;
-        Ok((results.collection, results.next_href))
+        let query = urlencoding::encode(query);
+        self.get_page(&format!("/search/users?q={query}&limit=24&linked_partitioning=1"), next_href)
+            .await
     }
 
-    /// Search for tracks (first page only)
-    pub async fn search_tracks(&self, query: &str) -> Result<Vec<Track>, ApiError> {
-        let encoded_query = urlencoding::encode(query);
-        let url = self.url_with_client_id(&format!("/search/tracks?q={encoded_query}&limit=20"));
-
-        let response = self
-            .http
-            .get(&url)
-            .header("Authorization", self.auth_header().await?)
-            .send()
-            .await?;
-
-        if response.status() == 401 {
-            return Err(self.rejected());
-        }
-
-        let results: TracksResponse = response.error_for_status()?.json().await?;
-        Ok(results.collection)
+    /// Search for tracks
+    pub async fn search_tracks(
+        &self,
+        query: &str,
+        next_href: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>), ApiError> {
+        let query = urlencoding::encode(query);
+        self.get_page(&format!("/search/tracks?q={query}&limit=24&linked_partitioning=1"), next_href)
+            .await
     }
 
-    /// Search for albums, EPs and singles (first page only)
-    pub async fn search_albums(&self, query: &str) -> Result<Vec<Album>, ApiError> {
-        let encoded_query = urlencoding::encode(query);
-        let url = self.url_with_client_id(&format!("/search/albums?q={encoded_query}&limit=20"));
-
-        let response = self
-            .http
-            .get(&url)
-            .header("Authorization", self.auth_header().await?)
-            .send()
-            .await?;
-
-        if response.status() == 401 {
-            return Err(self.rejected());
-        }
-
-        let results: AlbumsResponse = response.error_for_status()?.json().await?;
-        Ok(results.collection)
+    /// Search for albums, EPs and singles
+    pub async fn search_albums(
+        &self,
+        query: &str,
+        next_href: Option<&str>,
+    ) -> Result<(Vec<Album>, Option<String>), ApiError> {
+        let query = urlencoding::encode(query);
+        self.get_page(&format!("/search/albums?q={query}&limit=24&linked_partitioning=1"), next_href)
+            .await
     }
 
     /// Get recommended/featured playlists (uses the mixed selections endpoint)
@@ -685,6 +681,24 @@ mod tests {
         assert!(matches!(client.get_me().await, Err(ApiError::Unauthorized)));
         assert!(matches!(client.get_user_likes(1, None).await, Err(ApiError::Unauthorized)));
         assert_eq!(recorder.rejections(), 1);
+    }
+
+    #[tokio::test]
+    async fn pages_through_search_results() {
+        let (base_url, _) = serve(vec![
+            (200, r#"{"collection":[{"id":1,"title":"One"}],"next_href":"NEXT"}"#.to_string()),
+            (200, r#"{"collection":[{"id":2,"title":"Two"}],"next_href":null}"#.to_string()),
+        ])
+        .await;
+        let mut client = SoundCloudClient::new(jwt(3600));
+        client.api_base = base_url.clone();
+
+        let (first, next) = client.search_tracks("a b", None).await.unwrap();
+        assert_eq!((first[0].id, next.as_deref()), (1, Some("NEXT")));
+        // The next page comes from the href SoundCloud gave, as is
+        let next = format!("{base_url}/search/tracks?offset=1");
+        let (second, next) = client.search_tracks("a b", Some(&next)).await.unwrap();
+        assert_eq!((second[0].id, next), (2, None));
     }
 
     #[tokio::test]

@@ -209,6 +209,12 @@ pub struct UserPage {
     pub next_href: Option<String>,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AlbumPage {
+    pub albums: Vec<Album>,
+    pub next_href: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum RecommendationKind {
     Track,
@@ -582,6 +588,21 @@ impl SoundCloudClient {
         on_runtime(async move {
             let (users, next_href) = client.search_users(&query, next_href.as_deref()).await?;
             Ok(UserPage { users: into_vec(users), next_href })
+        })
+        .await
+    }
+
+    pub async fn search_tracks(&self, query: String, next_href: Option<String>) -> Result<TrackPage, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(track_page(client.search_tracks(&query, next_href.as_deref()).await?)) }).await
+    }
+
+    /// Albums, EPs and singles
+    pub async fn search_albums(&self, query: String, next_href: Option<String>) -> Result<AlbumPage, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move {
+            let (albums, next_href) = client.search_albums(&query, next_href.as_deref()).await?;
+            Ok(AlbumPage { albums: into_vec(albums), next_href })
         })
         .await
     }

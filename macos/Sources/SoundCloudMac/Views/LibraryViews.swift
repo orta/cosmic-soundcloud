@@ -143,7 +143,7 @@ struct SearchView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Search for artists", text: $search.query)
+                TextField("Search for tracks, albums and artists", text: $search.query)
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($fieldFocused)
@@ -163,7 +163,17 @@ struct SearchView: View {
             }
             .padding(10)
             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .padding(16)
+            .padding([.horizontal, .top], 16)
+
+            Picker("Search For", selection: $search.scope) {
+                ForEach(SearchScope.allCases) { scope in
+                    Text(scope.rawValue).tag(scope)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .padding(12)
 
             Divider()
             // Fill the rest of the page, so the field stays at the top
@@ -183,7 +193,113 @@ struct SearchView: View {
     }
 
     @ViewBuilder private var results: some View {
-        if let feed = app.search.results {
+        let search = app.search
+        switch search.scope {
+        case .tracks:
+            if let feed = search.tracks {
+                FeedTrackTable(
+                    feed: feed,
+                    emptyTitle: "No Tracks",
+                    emptySymbol: "magnifyingglass",
+                    emptyMessage: "No tracks match “\(search.submittedQuery)”."
+                )
+                // A new search is a new feed, which needs loading
+                .id(ObjectIdentifier(feed))
+            } else {
+                prompt
+            }
+        case .albums:
+            if let feed = search.albums {
+                AlbumResults(feed: feed, query: search.submittedQuery)
+                    .id(ObjectIdentifier(feed))
+            } else {
+                prompt
+            }
+        case .artists:
+            if let feed = search.artists {
+                ArtistResults(feed: feed, query: search.submittedQuery)
+                    .id(ObjectIdentifier(feed))
+            } else {
+                prompt
+            }
+        }
+    }
+
+    private var prompt: some View {
+        ContentUnavailableView(
+            "Search SoundCloud",
+            systemImage: "magnifyingglass",
+            description: Text("Find tracks, albums and artists.")
+        )
+    }
+}
+
+private struct AlbumResults: View {
+    let feed: Feed<Album>
+    let query: String
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        Group {
+            if !feed.items.isEmpty {
+                ScrollView {
+                    CardGrid {
+                        ForEach(Array(feed.items.enumerated()), id: \.offset) { index, album in
+                            CollectionCard(
+                                title: album.title,
+                                subtitle: subtitle(for: album),
+                                artworkURL: artworkURL(album.artworkUrl, size: .medium),
+                                isLoading: app.loadingCollectionID == album.id
+                            ) {
+                                app.playCollection(id: album.id)
+                            }
+                            .contextMenu { AlbumMenuItems(album: album, showsArtist: true) }
+                            .onAppear {
+                                if index == feed.items.count - 1 { Task { await feed.loadMore() } }
+                            }
+                        }
+                    }
+                    .padding(24)
+                    if feed.isLoading {
+                        ProgressView().padding(.bottom, 24)
+                    }
+                }
+            } else if !feed.hasLoaded || feed.isLoading {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = feed.errorMessage {
+                LoadErrorView(message: error) { Task { await feed.reload() } }
+            } else {
+                ContentUnavailableView.search(text: query)
+            }
+        }
+        .task { await feed.loadIfNeeded() }
+    }
+
+    /// "Artist · 2024"
+    private func subtitle(for album: Album) -> String {
+        guard let year = album.releaseYear else { return album.user.username }
+        return "\(album.user.username) · \(year)"
+    }
+}
+
+private struct ArtistResults: View {
+    let feed: Feed<User>
+    let query: String
+
+    var body: some View {
+        UserFeedList(feed: feed) {
+            ContentUnavailableView.search(text: query)
+        }
+    }
+}
+
+/// A list of users from a paginated feed, with loading, empty and error states.
+private struct UserFeedList<Empty: View>: View {
+    let feed: Feed<User>
+    @ViewBuilder let empty: () -> Empty
+
+    var body: some View {
+        Group {
             if !feed.items.isEmpty {
                 List {
                     ForEach(Array(feed.items.enumerated()), id: \.offset) { index, user in
@@ -196,20 +312,15 @@ struct SearchView: View {
                         ProgressView().frame(maxWidth: .infinity)
                     }
                 }
-            } else if feed.isLoading || !feed.hasLoaded {
+            } else if !feed.hasLoaded || feed.isLoading {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let error = feed.errorMessage {
-                LoadErrorView(message: error, retry: app.submitSearch)
+                LoadErrorView(message: error) { Task { await feed.reload() } }
             } else {
-                ContentUnavailableView.search(text: app.search.submittedQuery)
+                empty()
             }
-        } else {
-            ContentUnavailableView(
-                "Find Artists",
-                systemImage: "music.mic",
-                description: Text("Search SoundCloud for artists by name.")
-            )
         }
+        .task { await feed.loadIfNeeded() }
     }
 }
 

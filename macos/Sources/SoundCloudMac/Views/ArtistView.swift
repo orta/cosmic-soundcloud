@@ -116,14 +116,7 @@ private struct ArtistAlbums: View {
                             ) {
                                 app.playCollection(id: album.id)
                             }
-                            .contextMenu {
-                                Button("Play") { app.playCollection(id: album.id) }
-                                Button("Ask Claude for Similar Albums") { app.askClaude(.albums, about: album.claudeSeed) }
-                                if let permalink = album.permalinkUrl {
-                                    Divider()
-                                    Button("Open on SoundCloud") { openOnSoundCloud(permalink) }
-                                }
-                            }
+                            .contextMenu { AlbumMenuItems(album: album) }
                         }
                     }
                 }
