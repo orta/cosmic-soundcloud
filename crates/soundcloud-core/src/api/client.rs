@@ -39,6 +39,26 @@ fn log_transcodings(track: &Track) {
     }
 }
 
+/// The track in a play-history entry. Entries are `{"played_at": …, "track": {…}}`, and
+/// `track` is null once a track is deleted or made private. Bare tracks are accepted too.
+/// An entry that can't be read is skipped (and logged) rather than failing the whole page.
+fn history_track(entry: serde_json::Value) -> Option<Track> {
+    let track = match entry {
+        serde_json::Value::Object(mut fields) if fields.contains_key("track") => fields.remove("track")?,
+        other => other,
+    };
+    if track.is_null() {
+        return None;
+    }
+    match serde_json::from_value(track) {
+        Ok(track) => Some(track),
+        Err(e) => {
+            eprintln!("[api] Skipping a play-history entry that couldn't be read: {e}");
+            None
+        }
+    }
+}
+
 /// SoundCloud API error
 #[derive(Debug)]
 pub enum ApiError {
@@ -254,24 +274,10 @@ impl SoundCloudClient {
         &self,
         next_href: Option<&str>,
     ) -> Result<(Vec<Track>, Option<String>), ApiError> {
-        let url = match next_href {
-            Some(href) => href.to_string(),
-            None => self.url_with_client_id("/me/play-history/tracks?limit=25&linked_partitioning=1"),
-        };
-
-        let response = self
-            .http
-            .get(&url)
-            .header("Authorization", self.auth_header().await?)
-            .send()
+        let (entries, next_href) = self
+            .get_page::<serde_json::Value>("/me/play-history/tracks?limit=25&linked_partitioning=1", next_href)
             .await?;
-
-        if response.status() == 401 {
-            return Err(self.rejected());
-        }
-
-        let history: TracksResponse = response.json().await?;
-        Ok((history.collection, history.next_href))
+        Ok((entries.into_iter().filter_map(history_track).collect(), next_href))
     }
 
     /// Get any user's profile by ID
@@ -699,6 +705,27 @@ mod tests {
         let next = format!("{base_url}/search/tracks?offset=1");
         let (second, next) = client.search_tracks("a b", Some(&next)).await.unwrap();
         assert_eq!((second[0].id, next), (2, None));
+    }
+
+    #[tokio::test]
+    async fn reads_play_history_entries_and_skips_missing_tracks() {
+        let history = serde_json::json!({
+            "collection": [
+                { "played_at": 1_733_000_000_000_u64, "track_id": 1, "track": { "id": 1, "title": "One" } },
+                // Deleted since it was played
+                { "played_at": 1_733_000_000_000_u64, "track_id": 2, "track": null },
+                // Not a track at all
+                { "played_at": 1_733_000_000_000_u64, "track": { "title": "No ID" } },
+                { "id": 3, "title": "Bare" },
+            ],
+            "next_href": "NEXT",
+        });
+        let (base_url, _) = serve(vec![(200, history.to_string())]).await;
+        let client = SoundCloudClient::new(jwt(3600)).with_api_base(base_url);
+
+        let (tracks, next) = client.get_history(None).await.unwrap();
+        assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(next.as_deref(), Some("NEXT"));
     }
 
     #[tokio::test]
