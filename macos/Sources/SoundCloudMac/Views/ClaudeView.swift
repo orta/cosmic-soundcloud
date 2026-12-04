@@ -49,7 +49,8 @@ private struct ClaudeForm: View {
     @Bindable var model: ClaudeModel
     @Environment(AppModel.self) private var app
     @Environment(PlayerModel.self) private var player
-    @FocusState private var fieldFocused: Bool
+    private enum Field { case question, twist }
+    @FocusState private var focusedField: Field?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -68,7 +69,8 @@ private struct ClaudeForm: View {
                 TextField("Twist (optional)", text: $model.twist, prompt: Text("Twist (optional), e.g. “someone modern”"))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 280)
-                    .onSubmit(app.askClaude)
+                    .focused($focusedField, equals: .twist)
+                    .onSubmit(ask)
                 FlowLayout(spacing: 6) {
                     ForEach(ClaudeModel.suggestedTwists, id: \.self) { twist in
                         TwistChip(title: twist, isSelected: model.twist == twist) {
@@ -87,15 +89,24 @@ private struct ClaudeForm: View {
                     ProgressView().controlSize(.small)
                     Button("Cancel", action: model.cancel)
                 }
-                Button(action: app.askClaude) {
+                Button(action: ask) {
                     Label("Ask Claude", systemImage: "wand.and.stars")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.canAsk)
             }
         }
-        .onAppear { fieldFocused = true }
-        .onChange(of: model.mode) { fieldFocused = true }
+        // Leave the fields, so Space plays and pauses again
+        .onExitCommand { focusedField = nil }
+        // Coming back to earlier answers leaves Space for playback
+        .onAppear { if model.text.isEmpty { focusedField = .question } }
+        .onChange(of: model.mode) { focusedField = .question }
+    }
+
+    /// Ask, and leave the fields so Space goes back to playing and pausing
+    private func ask() {
+        focusedField = nil
+        app.askClaude()
     }
 
     private var questionField: some View {
@@ -107,8 +118,8 @@ private struct ClaudeForm: View {
                 .textFieldStyle(.plain)
                 .font(.title3)
                 .lineLimit(model.mode == .anything ? 1...4 : 1...1)
-                .focused($fieldFocused)
-                .onSubmit(app.askClaude)
+                .focused($focusedField, equals: .question)
+                .onSubmit(ask)
             if let seed = nowPlayingSeed, model.text != seed {
                 Button {
                     model.text = seed
@@ -121,7 +132,7 @@ private struct ClaudeForm: View {
             if !model.text.isEmpty {
                 Button {
                     model.text = ""
-                    fieldFocused = true
+                    focusedField = .question
                 } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                 }

@@ -134,10 +134,12 @@ final class PlayerModel {
 
     // MARK: Keyboard
 
-    /// Space toggles playback anywhere except while editing text.
+    /// Space toggles playback anywhere except while typing in a text field.
     ///
     /// Registering Space as a menu shortcut would swallow it in text fields too, so this
-    /// uses an event monitor that lets the key through when a text field has focus.
+    /// uses an event monitor that lets the key through to a text field with something in it.
+    /// An empty field gives it up: nothing typed starts with a space, and the Search and
+    /// Claude pages focus their field as they open.
     private func installSpaceBarShortcut() {
         let controller = controller
         spaceBarMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -146,8 +148,10 @@ final class PlayerModel {
                 .subtracting([.capsLock, .numericPad, .function])
             let spaceKeyCode: UInt16 = 49
             guard event.keyCode == spaceKeyCode, modifiers.isEmpty else { return event }
-            let isEditingText = MainActor.assumeIsolated { event.window?.firstResponder is NSText }
-            if isEditingText { return event }
+            let isTyping = MainActor.assumeIsolated {
+                (event.window?.firstResponder as? NSText).map { !$0.string.isEmpty } ?? false
+            }
+            if isTyping { return event }
             controller.togglePlayPause()
             return nil
         }

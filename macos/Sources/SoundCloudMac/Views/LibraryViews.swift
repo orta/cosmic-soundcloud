@@ -147,7 +147,9 @@ struct SearchView: View {
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($fieldFocused)
-                    .onSubmit(app.submitSearch)
+                    .onSubmit(submitSearch)
+                    // Leave the field, so Space plays and pauses again
+                    .onExitCommand { fieldFocused = false }
                 if !search.query.isEmpty {
                     Button {
                         search.query = ""
@@ -169,8 +171,15 @@ struct SearchView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("Search")
-        .onAppear { fieldFocused = true }
+        // Coming back to earlier results leaves Space for playback
+        .onAppear { fieldFocused = search.query.isEmpty }
         .onChange(of: app.searchFocusRequest) { fieldFocused = true }
+    }
+
+    /// Search, and leave the field so Space goes back to playing and pausing
+    private func submitSearch() {
+        fieldFocused = false
+        app.submitSearch()
     }
 
     @ViewBuilder private var results: some View {
