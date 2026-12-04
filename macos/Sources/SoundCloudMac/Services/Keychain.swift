@@ -7,6 +7,7 @@ import Security
 enum Keychain {
     enum Item: String {
         case oauthToken = "oauth_token"
+        case refreshToken = "oauth_refresh_token"
         case rockskyCredentials = "rocksky_credentials"
     }
 

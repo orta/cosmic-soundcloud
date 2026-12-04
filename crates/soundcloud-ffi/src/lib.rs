@@ -51,7 +51,7 @@ async fn on_runtime<T: Send + 'static>(
 #[derive(Debug, uniffi::Error)]
 #[uniffi::export(Display)]
 pub enum CoreError {
-    /// The OAuth token was rejected or has expired
+    /// The sign-in was rejected or has expired
     Unauthorized,
     NotFound,
     /// The request didn't complete (offline, timeout, server error)
@@ -70,7 +70,7 @@ pub enum CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unauthorized => write!(f, "SoundCloud rejected the token. It may have expired."),
+            Self::Unauthorized => write!(f, "SoundCloud rejected the sign-in. It may have expired."),
             Self::NotFound => write!(f, "Not found on SoundCloud."),
             Self::Network { message } => write!(f, "Couldn't reach SoundCloud: {message}"),
             Self::Decode { message } => write!(f, "Unexpected response from SoundCloud: {message}"),
@@ -432,8 +432,45 @@ fn track_page((tracks, next_href): (Vec<sc::api::Track>, Option<String>)) -> Tra
 
 // === SoundCloud API ===
 
-/// SoundCloud api-v2 client, authenticated with the OAuth token from a signed-in browser
-/// session.
+/// The tokens of a soundcloud.com sign-in
+#[derive(Clone, uniffi::Record)]
+pub struct SessionTokens {
+    /// The `oauth_token` cookie
+    pub access_token: String,
+    /// The `oauth_refresh_token` cookie, which renews the access token
+    pub refresh_token: Option<String>,
+}
+
+impl From<sc::api::SessionTokens> for SessionTokens {
+    fn from(tokens: sc::api::SessionTokens) -> Self {
+        Self { access_token: tokens.access_token, refresh_token: tokens.refresh_token }
+    }
+}
+
+/// Hears what happens to a [`SoundCloudClient`]'s sign-in. Called on a background thread,
+/// during the request that caused it: return quickly.
+#[uniffi::export(callback_interface)]
+pub trait SessionObserver: Send + Sync {
+    /// The tokens were renewed. Save them: the refresh token from before no longer works.
+    fn tokens_renewed(&self, tokens: SessionTokens);
+    /// The sign-in is no longer accepted, so only signing in again will help.
+    /// Called once.
+    fn session_rejected(&self);
+}
+
+struct ObserverListener(Box<dyn SessionObserver>);
+
+impl sc::api::SessionListener for ObserverListener {
+    fn renewed(&self, tokens: &sc::api::SessionTokens) {
+        self.0.tokens_renewed(tokens.clone().into());
+    }
+
+    fn rejected(&self) {
+        self.0.session_rejected();
+    }
+}
+
+/// SoundCloud api-v2 client, authenticated with the tokens of a signed-in browser session.
 #[derive(uniffi::Object)]
 pub struct SoundCloudClient {
     inner: sc::api::SoundCloudClient,
@@ -441,10 +478,34 @@ pub struct SoundCloudClient {
 
 #[uniffi::export]
 impl SoundCloudClient {
-    /// `oauth_token` may include the leading "OAuth " from the Authorization header.
+    /// `oauth_token` may include the leading "OAuth " from the Authorization header. A
+    /// token from soundcloud.com stops working a day after it was issued: use
+    /// [`Self::with_refresh_token`] to stay signed in.
     #[uniffi::constructor]
     pub fn new(oauth_token: String) -> Arc<Self> {
         Arc::new(Self { inner: sc::api::SoundCloudClient::new(oauth_token) })
+    }
+
+    /// A client that renews its access token before it expires, using `refresh_token`
+    /// (soundcloud.com's `oauth_refresh_token` cookie). `observer` hears about each renewal
+    /// and about the sign-in no longer being accepted.
+    #[uniffi::constructor]
+    #[allow(clippy::needless_pass_by_value, reason = "UniFFI passes arguments as owned values")]
+    pub fn with_refresh_token(
+        oauth_token: String,
+        refresh_token: Option<String>,
+        observer: Box<dyn SessionObserver>,
+    ) -> Arc<Self> {
+        let listener = ObserverListener(observer);
+        Arc::new(Self {
+            inner: sc::api::SoundCloudClient::with_refresh_token(&oauth_token, refresh_token.as_deref(), listener),
+        })
+    }
+
+    /// The tokens in use now. Renewing replaces the ones the client was created with, so
+    /// save these.
+    pub fn tokens(&self) -> SessionTokens {
+        self.inner.session_tokens().into()
     }
 
     /// The signed-in user. Use this to check that a token works.

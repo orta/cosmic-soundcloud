@@ -42,6 +42,9 @@ pub enum AuthState {
     NotAuthenticated,
     Authenticating,
     Authenticated,
+    /// The saved sign-in is no longer accepted
+    Expired,
+    /// Signing in failed for another reason, such as being offline
     Failed(String),
 }
 
@@ -190,6 +193,14 @@ pub struct AppModel {
     // === Authentication ===
     auth_state: AuthState,
     login_token_input: String,
+    login_refresh_token_input: String,
+    /// Saves the tokens whenever the client renews them
+    session_store: keyring::SessionStore,
+    /// Whether the sign-in in progress uses tokens typed into the login screen, rather than
+    /// ones saved at an earlier launch
+    manual_login: bool,
+    /// Why the tokens typed into the login screen were turned down
+    login_error: Option<String>,
 
     // === User Data ===
     current_user: Option<User>,
@@ -258,7 +269,9 @@ pub enum Message {
 
     // Authentication
     LoginTokenInput(String),
+    LoginRefreshTokenInput(String),
     SubmitToken,
+    RetryLogin,
     Logout,
     UserLoaded(Result<User, String>),
 
@@ -389,6 +402,7 @@ impl cosmic::Application for AppModel {
 
         // Check if we have a saved token in keyring
         // Also migrate any token from old config storage to keyring
+        let session_store = keyring::SessionStore::new();
         let (auth_state, api_client) = {
             // Try to get token from keyring first
             eprintln!("[init] Checking keyring for existing token...");
@@ -419,9 +433,10 @@ impl cosmic::Application for AppModel {
 
             if let Some(token) = token {
                 eprintln!("[init] Token found, will authenticate (token length: {})", token.len());
+                let refresh_token = keyring::get_refresh_token().ok().flatten();
                 (
                     AuthState::Authenticating,
-                    Some(SoundCloudClient::new(token)),
+                    Some(session_store.client(&token, refresh_token.as_deref())),
                 )
             } else {
                 eprintln!("[init] No token, showing login screen");
@@ -447,6 +462,10 @@ impl cosmic::Application for AppModel {
             config,
             auth_state,
             login_token_input: String::new(),
+            login_refresh_token_input: String::new(),
+            session_store,
+            manual_login: false,
+            login_error: None,
             current_user: None,
             api_client,
             current_tab: LibraryTab::default(),
@@ -499,15 +518,8 @@ impl cosmic::Application for AppModel {
         app.rebuild_nav();
 
         // If we have a token, fetch user info
-        let command = if app.api_client.is_some() {
-            let client = app.api_client.clone().unwrap();
-            cosmic::task::future(async move {
-                match client.get_me().await {
-                    Ok(user) => Message::UserLoaded(Ok(user)),
-                    Err(e) => Message::UserLoaded(Err(e.to_string())),
-                }
-            })
-            .map(cosmic::Action::App)
+        let command = if let Some(client) = app.api_client.clone() {
+            Self::load_user(client)
         } else {
             app.update_title()
         };
@@ -588,6 +600,7 @@ impl cosmic::Application for AppModel {
         let main_content = match &self.auth_state {
             AuthState::Authenticated => self.view_main_layout(),
             AuthState::Authenticating => self.view_loading("Authenticating..."),
+            AuthState::Expired => self.view_expired(),
             AuthState::Failed(err) => self.view_error(err),
             AuthState::NotAuthenticated => self.view_login(),
         };
@@ -640,6 +653,13 @@ impl cosmic::Application for AppModel {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
+        // Every request's result arrives here, so this notices as soon as one finds that
+        // SoundCloud no longer accepts the sign-in
+        if matches!(self.auth_state, AuthState::Authenticated) && self.session_store.is_rejected() {
+            eprintln!("[login] The sign-in has expired");
+            self.auth_state = AuthState::Expired;
+        }
+
         match message {
             Message::ToggleContextPage(context_page) => {
                 if self.context_page == context_page {
@@ -665,20 +685,22 @@ impl cosmic::Application for AppModel {
                 self.login_token_input = input;
             }
 
+            Message::LoginRefreshTokenInput(input) => {
+                self.login_refresh_token_input = input;
+            }
+
             Message::SubmitToken => {
                 let token = self.login_token_input.trim().to_string();
                 eprintln!("[login] SubmitToken called, token length: {}", token.len());
                 if !token.is_empty() {
                     eprintln!("[login] Token is not empty, proceeding with auth...");
                     self.auth_state = AuthState::Authenticating;
-                    self.api_client = Some(SoundCloudClient::new(token.clone()));
-
-                    // Try to save to keyring (may not work on all systems)
-                    eprintln!("[login] Storing token in keyring...");
-                    match keyring::store_token(&token) {
-                        Ok(()) => eprintln!("[login] Token stored in keyring"),
-                        Err(e) => eprintln!("[login] Keyring unavailable: {e}"),
-                    }
+                    self.manual_login = true;
+                    self.login_error = None;
+                    self.session_store.invalidate();
+                    self.session_store = keyring::SessionStore::new();
+                    let refresh_token = self.login_refresh_token_input.trim();
+                    self.api_client = Some(self.session_store.client(&token, Some(refresh_token)));
 
                     // Also save to config as fallback
                     self.config.oauth_token = Some(token);
@@ -692,22 +714,16 @@ impl cosmic::Application for AppModel {
                     // Fetch user info
                     eprintln!("[login] Fetching user info from API...");
                     let client = self.api_client.clone().unwrap();
-                    return cosmic::task::future(async move {
-                        eprintln!("[login] Making API request to /me...");
-                        match client.get_me().await {
-                            Ok(user) => {
-                                eprintln!("[login] API success: got user {}", user.username);
-                                Message::UserLoaded(Ok(user))
-                            }
-                            Err(e) => {
-                                eprintln!("[login] API error: {e}");
-                                Message::UserLoaded(Err(e.to_string()))
-                            }
-                        }
-                    })
-                    .map(cosmic::Action::App);
+                    return Self::load_user(client);
                 } else {
                     eprintln!("[login] Token is empty, ignoring submit");
+                }
+            }
+
+            Message::RetryLogin => {
+                if let Some(client) = self.api_client.clone() {
+                    self.auth_state = AuthState::Authenticating;
+                    return Self::load_user(client);
                 }
             }
 
@@ -716,6 +732,9 @@ impl cosmic::Application for AppModel {
                 self.api_client = None;
                 self.current_user = None;
                 self.login_token_input.clear();
+                self.login_refresh_token_input.clear();
+                self.login_error = None;
+                self.session_store.invalidate();
                 self.likes = PaginatedData::default();
                 self.history = PaginatedData::default();
 
@@ -761,12 +780,29 @@ impl cosmic::Application for AppModel {
                         }
                         self.current_user = Some(user);
                         self.auth_state = AuthState::Authenticated;
+                        // Save the tokens once they've worked. A renewal while checking
+                        // may have replaced the ones signed in with.
+                        if let Some(client) = &self.api_client {
+                            self.session_store.save(|| client.session_tokens());
+                        }
                         return cosmic::task::batch(tasks);
                     }
                     Err(err) => {
                         eprintln!("[login] Authentication failed: {err}");
-                        self.auth_state = AuthState::Failed(err);
-                        self.api_client = None;
+                        if !self.session_store.is_rejected() {
+                            // Probably offline: keep the client so it can be retried
+                            self.auth_state = AuthState::Failed(err);
+                        } else if self.manual_login {
+                            self.session_store.invalidate();
+                            self.api_client = None;
+                            self.login_error = Some(
+                                "SoundCloud didn't accept those tokens. Log in again in a new private window and copy them from there."
+                                    .to_string(),
+                            );
+                            self.auth_state = AuthState::NotAuthenticated;
+                        } else {
+                            self.auth_state = AuthState::Expired;
+                        }
                     }
                 }
             }
@@ -2044,17 +2080,34 @@ impl AppModel {
         let space_m = cosmic::theme::spacing().space_m;
         let space_l = cosmic::theme::spacing().space_l;
 
-        let content = widget::column::with_capacity(5)
+        let content = widget::column::with_capacity(9)
             .push(widget::text::title1("Welcome to SoundCloud for COSMIC"))
             .push(widget::vertical_space().height(Length::Fixed(space_l as f32)))
             .push(widget::text::body(
-                "Enter your SoundCloud OAuth token to get started.\n\
-                 You can find this in your browser cookies after logging into SoundCloud. You need to look through networking requests to find 'authorization' headers.",
+                "Sign in with two cookies from soundcloud.com:\n\
+                 1. Open a private window (Ctrl+Shift+P in Firefox, Ctrl+Shift+N in Chrome) and log in at soundcloud.com.\n\
+                 2. Open the developer tools and find soundcloud.com's cookies (Storage in Firefox, Application in Chrome).\n\
+                 3. Copy oauth_token and oauth_refresh_token into the fields below.\n\
+                 4. Close the private window without logging out. The app renews this sign-in from now on,\n\
+                 and a browser renewing it too would sign the app out.",
             ))
+            .push_maybe(self.login_error.as_deref().map(|error| {
+                widget::column::with_capacity(2)
+                    .push(widget::vertical_space().height(Length::Fixed(space_m as f32)))
+                    .push(widget::text::body(error).class(cosmic::theme::Text::Accent))
+            }))
             .push(widget::vertical_space().height(Length::Fixed(space_m as f32)))
             .push(
-                widget::text_input("OAuth token (e.g., 2-310174-...)", &self.login_token_input)
+                widget::text_input("oauth_token", &self.login_token_input)
                     .on_input(Message::LoginTokenInput)
+                    .on_submit(|_| Message::SubmitToken)
+                    .password()
+                    .width(Length::Fixed(400.0)),
+            )
+            .push(widget::vertical_space().height(Length::Fixed(space_m as f32)))
+            .push(
+                widget::text_input("oauth_refresh_token", &self.login_refresh_token_input)
+                    .on_input(Message::LoginRefreshTokenInput)
                     .on_submit(|_| Message::SubmitToken)
                     .password()
                     .width(Length::Fixed(400.0)),
@@ -2089,10 +2142,15 @@ impl AppModel {
         let space_m = cosmic::theme::spacing().space_m;
 
         let content = widget::column::with_capacity(4)
-            .push(widget::text::title3("Authentication Failed"))
+            .push(widget::text::title3("Couldn't Sign In"))
             .push(widget::text::body(error))
             .push(widget::vertical_space().height(Length::Fixed(space_m as f32)))
-            .push(widget::button::standard("Try Again").on_press(Message::Logout))
+            .push(
+                widget::row::with_capacity(2)
+                    .spacing(space_m)
+                    .push(widget::button::standard("Use Different Tokens").on_press(Message::Logout))
+                    .push(widget::button::suggested("Try Again").on_press(Message::RetryLogin)),
+            )
             .align_x(Alignment::Center);
 
         widget::container(content)
@@ -2101,6 +2159,42 @@ impl AppModel {
             .align_x(Horizontal::Center)
             .align_y(Vertical::Center)
             .into()
+    }
+
+    fn view_expired(&self) -> Element<'_, Message> {
+        let space_m = cosmic::theme::spacing().space_m;
+
+        let content = widget::column::with_capacity(4)
+            .push(widget::text::title3("Your SoundCloud sign-in has expired"))
+            .push(widget::text::body("Sign in again with fresh cookies from soundcloud.com."))
+            .push(widget::vertical_space().height(Length::Fixed(space_m as f32)))
+            .push(widget::button::suggested("Sign In Again").on_press(Message::Logout))
+            .align_x(Alignment::Center);
+
+        widget::container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+    }
+
+    /// Check the sign-in by fetching the signed-in user
+    fn load_user(client: SoundCloudClient) -> Task<cosmic::Action<Message>> {
+        cosmic::task::future(async move {
+            eprintln!("[login] Making API request to /me...");
+            match client.get_me().await {
+                Ok(user) => {
+                    eprintln!("[login] API success: got user {}", user.username);
+                    Message::UserLoaded(Ok(user))
+                }
+                Err(e) => {
+                    eprintln!("[login] API error: {e}");
+                    Message::UserLoaded(Err(e.to_string()))
+                }
+            }
+        })
+        .map(cosmic::Action::App)
     }
 
     /// View for artist page showing artist info with tabs for albums and tracks

@@ -8,9 +8,14 @@
 //! version changes and are encrypted at rest.
 
 use keyring::Entry;
+use soundcloud_core::api::{SessionListener, SessionTokens, SoundCloudClient};
+use soundcloud_core::playback::RockskyCredentials;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const SERVICE_NAME: &str = "com.github.orta.cosmic-soundcloud";
 const TOKEN_KEY: &str = "oauth_token";
+const REFRESH_TOKEN_KEY: &str = "oauth_refresh_token";
 
 /// Store the OAuth token in the system keyring
 pub fn store_token(token: &str) -> Result<(), keyring::Error> {
@@ -62,13 +67,92 @@ pub fn get_token() -> Result<Option<String>, keyring::Error> {
     }
 }
 
-/// Delete the OAuth token from the system keyring
+/// Delete the OAuth token and its refresh token from the system keyring
 pub fn delete_token() -> Result<(), keyring::Error> {
-    let entry = Entry::new(SERVICE_NAME, TOKEN_KEY)?;
-    match entry.delete_credential() {
-        Ok(()) => Ok(()),
-        Err(keyring::Error::NoEntry) => Ok(()), // Already deleted
+    for key in [TOKEN_KEY, REFRESH_TOKEN_KEY] {
+        match Entry::new(SERVICE_NAME, key)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {} // Already deleted
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Retrieve the refresh token, which renews the OAuth token, from the system keyring
+pub fn get_refresh_token() -> Result<Option<String>, keyring::Error> {
+    match Entry::new(SERVICE_NAME, REFRESH_TOKEN_KEY)?.get_password() {
+        Ok(token) => Ok(Some(token)),
+        Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// Store both tokens of a sign-in in the system keyring
+fn store_session(tokens: &SessionTokens) -> Result<(), keyring::Error> {
+    store_token(&tokens.access_token)?;
+    let entry = Entry::new(SERVICE_NAME, REFRESH_TOKEN_KEY)?;
+    match &tokens.refresh_token {
+        Some(refresh_token) => entry.set_password(refresh_token),
+        None => match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Keeps a client's tokens in the keyring as it renews them, until signing out, and
+/// notes when they stop being accepted.
+///
+/// soundcloud.com's access token expires a day after it's issued, and the client renews it
+/// with the refresh token. Each renewal spends the refresh token, so the new one has to be
+/// saved for the next launch.
+#[derive(Clone)]
+pub struct SessionStore {
+    /// False once signed out. Held while saving, so older tokens never replace newer ones.
+    active: Arc<Mutex<bool>>,
+    rejected: Arc<AtomicBool>,
+}
+
+impl SessionListener for SessionStore {
+    fn renewed(&self, tokens: &SessionTokens) {
+        self.save(|| tokens.clone());
+    }
+
+    fn rejected(&self) {
+        self.rejected.store(true, Ordering::Release);
+    }
+}
+
+impl SessionStore {
+    pub fn new() -> Self {
+        Self { active: Arc::new(Mutex::new(true)), rejected: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// A client signed in with `token`, which saves its tokens here whenever it renews them
+    pub fn client(&self, token: &str, refresh_token: Option<&str>) -> SoundCloudClient {
+        SoundCloudClient::with_refresh_token(token, refresh_token, self.clone())
+    }
+
+    /// Whether the client's sign-in has stopped being accepted. It's set during the
+    /// request that found out, before that request's result reaches the app.
+    pub fn is_rejected(&self) -> bool {
+        self.rejected.load(Ordering::Acquire)
+    }
+
+    /// Save the tokens `tokens` returns. It's called under the lock, so a renewal on another
+    /// thread is either already in them or saved after them.
+    pub fn save(&self, tokens: impl FnOnce() -> SessionTokens) {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if *active
+            && let Err(e) = store_session(&tokens())
+        {
+            eprintln!("[keyring] Couldn't save the tokens: {e}");
+        }
+    }
+
+    /// Stop saving, after signing out, in case a request still in flight renews the tokens
+    pub fn invalidate(&self) {
+        *self.active.lock().unwrap_or_else(PoisonError::into_inner) = false;
     }
 }
 

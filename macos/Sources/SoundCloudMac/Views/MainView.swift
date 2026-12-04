@@ -130,7 +130,7 @@ private struct AccountMenu: View {
 }
 
 extension View {
-    /// Logging out forgets the token, which is fiddly to fetch again, so confirm first.
+    /// Logging out forgets the tokens, which are fiddly to fetch again, so confirm first.
     func signOutConfirmation(isPresented: Binding<Bool>) -> some View {
         modifier(SignOutConfirmation(isPresented: isPresented))
     }
@@ -144,7 +144,7 @@ private struct SignOutConfirmation: ViewModifier {
         content.confirmationDialog("Log out of SoundCloud?", isPresented: $isPresented) {
             Button("Log Out", role: .destructive, action: app.signOut)
         } message: {
-            Text("You'll need to paste your OAuth token again to sign back in.")
+            Text("You'll need to copy your tokens from soundcloud.com again to sign back in.")
         }
     }
 }

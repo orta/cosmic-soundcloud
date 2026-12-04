@@ -94,8 +94,35 @@ private func makeTrack(id: UInt64) -> Track {
 }
 
 @Test func coreErrorUsesRustMessages() {
-    #expect(CoreError.Unauthorized.localizedDescription == "SoundCloud rejected the token. It may have expired.")
+    #expect(CoreError.Unauthorized.localizedDescription == "SoundCloud rejected the sign-in. It may have expired.")
     #expect(CoreError.Network(message: "offline").localizedDescription == "Couldn't reach SoundCloud: offline")
+}
+
+private final class RecordingSessionObserver: SessionObserver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _renewals = 0
+    private var _rejections = 0
+
+    var renewals: Int { lock.withLock { _renewals } }
+    var rejections: Int { lock.withLock { _rejections } }
+
+    func tokensRenewed(tokens: SessionTokens) {
+        lock.withLock { _renewals += 1 }
+    }
+
+    func sessionRejected() {
+        lock.withLock { _rejections += 1 }
+    }
+}
+
+@Test func clientReportsTheTokensItWasGivenUntilItRenewsThem() {
+    let client = SoundCloudClient.withRefreshToken(
+        oauthToken: "OAuth 2-310174-123456-AbCdEfGh\n",
+        refreshToken: " refresh ",
+        observer: RecordingSessionObserver()
+    )
+    #expect(client.tokens() == SessionTokens(accessToken: "2-310174-123456-AbCdEfGh", refreshToken: "refresh"))
+    #expect(SoundCloudClient(oauthToken: "abc").tokens().refreshToken == nil)
 }
 
 @Test func cancelledClaudeQuestionThrowsWithoutAskingClaude() async {
@@ -124,10 +151,28 @@ func claudeRecommendsArtists() async throws {
 /// Hits the real API, so it only runs when SOUNDCLOUD_NETWORK_TESTS is set.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SOUNDCLOUD_NETWORK_TESTS"] != nil))
 func invalidTokenIsRejectedAsUnauthorized() async {
-    let client = SoundCloudClient(oauthToken: "not-a-real-token")
+    let observer = RecordingSessionObserver()
+    let client = SoundCloudClient.withRefreshToken(oauthToken: "not-a-real-token", refreshToken: nil, observer: observer)
     await #expect(throws: CoreError.Unauthorized) {
         _ = try await client.me()
     }
+    await #expect(throws: CoreError.Unauthorized) {
+        _ = try await client.likes(userId: 1, nextHref: nil)
+    }
+    #expect(observer.rejections == 1)
+}
+
+/// Signs in with a real access token (SOUNDCLOUD_TOKEN) and loads the first page of likes.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["SOUNDCLOUD_TOKEN"] != nil))
+func signsInWithARealToken() async throws {
+    let token = ProcessInfo.processInfo.environment["SOUNDCLOUD_TOKEN"]!
+    let observer = RecordingSessionObserver()
+    let client = SoundCloudClient.withRefreshToken(oauthToken: token, refreshToken: nil, observer: observer)
+    let me = try await client.me()
+    let likes = try await client.likes(userId: me.id, nextHref: nil)
+    #expect(!likes.tracks.isEmpty)
+    #expect(observer.rejections == 0 && observer.renewals == 0)
+    #expect(client.tokens().accessToken == token)
 }
 
 /// Real playback through the controller, AVPlayer and (for DRM-only tracks) FairPlay, at

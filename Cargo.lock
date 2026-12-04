@@ -5680,6 +5680,7 @@ dependencies = [
 name = "soundcloud-core"
 version = "0.5.0"
 dependencies = [
+ "base64",
  "dirs",
  "m3u8-rs",
  "reqwest",

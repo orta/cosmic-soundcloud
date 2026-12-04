@@ -2,8 +2,14 @@
 
 use reqwest::{Client, StatusCode};
 use std::fmt;
+use std::sync::Arc;
 
-use super::types::{Album, AlbumsResponse, LikesResponse, OfficialStreams, Playlist, Stream, StreamUrlResponse, Track, Transcoding, TracksResponse, User, UsersSearchResponse};
+use super::session::{Session, SessionListener, SessionTokens};
+
+use super::types::{
+    Album, AlbumsResponse, LikesResponse, OfficialStreams, Playlist, Stream, StreamUrlResponse, Track, Transcoding,
+    TracksResponse, User, UsersSearchResponse,
+};
 
 const SOUNDCLOUD_API_V2: &str = "https://api-v2.soundcloud.com";
 /// The official public API, which serves unencrypted AAC HLS to third-party players
@@ -61,42 +67,73 @@ impl From<reqwest::Error> for ApiError {
     }
 }
 
-/// SoundCloud API client
+/// SoundCloud API client. Clones share one sign-in.
 #[derive(Clone)]
 pub struct SoundCloudClient {
     http: Client,
-    oauth_token: String,
+    session: Arc<Session>,
     client_id: String,
+    api_base: String,
 }
 
 impl SoundCloudClient {
-    /// Create a new client with OAuth token
+    /// Create a client from an access token alone. soundcloud.com's tokens stop working a
+    /// day after they're issued: use [`Self::with_refresh_token`] to keep them going.
     pub fn new(oauth_token: impl Into<String>) -> Self {
-        let token = oauth_token.into();
-        // Strip "OAuth " prefix if present
-        let clean_token = token
-            .strip_prefix("OAuth ")
-            .unwrap_or(&token)
-            .to_string();
+        Self::with_session(SessionTokens::new(&oauth_token.into(), None), None)
+    }
 
+    /// Create a client that renews its access token before it expires, using
+    /// `refresh_token` (soundcloud.com's `oauth_refresh_token` cookie). `listener` hears about
+    /// each renewal, so it can save the new tokens, and about the sign-in no longer being
+    /// accepted.
+    pub fn with_refresh_token(
+        oauth_token: &str,
+        refresh_token: Option<&str>,
+        listener: impl SessionListener + 'static,
+    ) -> Self {
+        Self::with_session(SessionTokens::new(oauth_token, refresh_token), Some(Box::new(listener)))
+    }
+
+    fn with_session(tokens: SessionTokens, listener: Option<Box<dyn SessionListener>>) -> Self {
         Self {
             http: Client::new(),
-            oauth_token: clean_token,
+            session: Arc::new(Session::new(tokens, listener)),
             client_id: DEFAULT_CLIENT_ID.to_string(),
+            api_base: SOUNDCLOUD_API_V2.to_string(),
         }
     }
 
-    /// Build authorization header value
-    fn auth_header(&self) -> String {
-        format!("OAuth {}", self.oauth_token)
+    /// The tokens in use now. Renewing replaces the ones the client was created with.
+    #[must_use]
+    pub fn session_tokens(&self) -> SessionTokens {
+        self.session.tokens()
+    }
+
+    /// Send requests to a test server instead of SoundCloud
+    #[cfg(test)]
+    pub(crate) fn with_api_base(mut self, api_base: String) -> Self {
+        self.api_base = api_base;
+        self
+    }
+
+    /// The Authorization header, renewing the access token first if it's about to expire
+    async fn auth_header(&self) -> Result<String, ApiError> {
+        self.session.authorization(&self.http, &self.client_id).await
+    }
+
+    /// api-v2 turned the token down (a 401), so the sign-in is over
+    fn rejected(&self) -> ApiError {
+        self.session.reject();
+        ApiError::Unauthorized
     }
 
     /// Build URL with client_id parameter
     fn url_with_client_id(&self, endpoint: &str) -> String {
         let separator = if endpoint.contains('?') { '&' } else { '?' };
         format!(
-            "{SOUNDCLOUD_API_V2}{endpoint}{separator}client_id={}",
-            self.client_id
+            "{}{endpoint}{separator}client_id={}",
+            self.api_base, self.client_id
         )
     }
 
@@ -106,12 +143,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
 
         Ok(response.json().await?)
@@ -133,12 +170,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
 
         let likes: LikesResponse = response.json().await?;
@@ -152,12 +189,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .put(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
         Ok(())
     }
@@ -168,12 +205,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .delete(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
         Ok(())
     }
@@ -191,12 +228,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
 
         let history: TracksResponse = response.json().await?;
@@ -209,12 +246,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
         if response.status() == 404 {
             return Err(ApiError::NotFound);
@@ -232,12 +269,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
 
         let albums: AlbumsResponse = response.json().await?;
@@ -260,12 +297,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
 
         let tracks: TracksResponse = response.json().await?;
@@ -287,12 +324,12 @@ impl SoundCloudClient {
             let response = self
                 .http
                 .get(&url)
-                .header("Authorization", self.auth_header())
+                .header("Authorization", self.auth_header().await?)
                 .send()
                 .await?;
 
             if response.status() == 401 {
-                return Err(ApiError::Unauthorized);
+                return Err(self.rejected());
             }
 
             let tracks: Vec<Track> = response.json().await?;
@@ -310,12 +347,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
         if response.status() == 404 {
             return Err(ApiError::NotFound);
@@ -391,12 +428,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
 
         let results: UsersSearchResponse = response.json().await?;
@@ -411,12 +448,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
 
         let results: TracksResponse = response.error_for_status()?.json().await?;
@@ -431,12 +468,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
 
         let results: AlbumsResponse = response.error_for_status()?.json().await?;
@@ -451,12 +488,12 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?;
 
         if response.status() == 401 {
-            return Err(ApiError::Unauthorized);
+            return Err(self.rejected());
         }
 
         // The mixed-selections endpoint returns a different structure
@@ -588,7 +625,7 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .send()
             .await?
             .error_for_status()?;
@@ -607,7 +644,7 @@ impl SoundCloudClient {
         let response = self
             .http
             .get(&url)
-            .header("Authorization", self.auth_header())
+            .header("Authorization", self.auth_header().await?)
             .header("Accept", "application/json; charset=utf-8")
             .send()
             .await?;
@@ -623,5 +660,38 @@ impl SoundCloudClient {
             .hls_aac_160_url
             .or(streams.hls_aac_96_url)
             .ok_or(ApiError::NoStreamUrl)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::session::tests::{Recorder, jwt};
+    use crate::api::test_server::serve;
+
+    async fn client(responses: Vec<(u16, String)>) -> (SoundCloudClient, Arc<Recorder>) {
+        let (base_url, _) = serve(responses).await;
+        let recorder = Arc::new(Recorder::default());
+        let mut client = SoundCloudClient::with_refresh_token(&jwt(3600), Some("r1"), recorder.clone());
+        client.api_base = base_url;
+        (client, recorder)
+    }
+
+    #[tokio::test]
+    async fn a_401_ends_the_sign_in_once() {
+        let unauthorized = (401, r#"{"error":"unauthorized"}"#.to_string());
+        let (client, recorder) = client(vec![unauthorized.clone(), unauthorized]).await;
+
+        assert!(matches!(client.get_me().await, Err(ApiError::Unauthorized)));
+        assert!(matches!(client.get_user_likes(1, None).await, Err(ApiError::Unauthorized)));
+        assert_eq!(recorder.rejections(), 1);
+    }
+
+    #[tokio::test]
+    async fn other_failures_leave_the_sign_in_alone() {
+        let (client, recorder) = client(vec![(404, "{}".to_string())]).await;
+
+        assert!(matches!(client.get_user(1).await, Err(ApiError::NotFound)));
+        assert_eq!(recorder.rejections(), 0);
     }
 }

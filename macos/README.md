@@ -40,13 +40,18 @@ CLAUDE_TESTS=1 swift test
 
 ## Signing In
 
-Like the COSMIC app, this uses the OAuth token from a logged-in browser session:
+Like the COSMIC app, this takes over a soundcloud.com browser session:
 
-1. Log in at soundcloud.com.
-2. Open the developer tools and find a request to `api-v2.soundcloud.com` in the Network tab.
-3. Paste the value of its `Authorization` header into the app.
+1. Open a private window (⇧⌘N in Safari and Chrome, ⇧⌘P in Firefox) and log in at soundcloud.com.
+2. Open the developer tools and find soundcloud.com's cookies: under Storage in Safari and Firefox, or Application in Chrome.
+3. Paste the `oauth_token` and `oauth_refresh_token` cookies into the app.
+4. Close the private window without logging out.
 
-The app stores the token in your login keychain (service `com.github.orta.soundcloud-mac`). Rocksky credentials, set under Settings → Scrobbling, are stored there too.
+The access token (`oauth_token`) expires a day after it's issued. The app renews it before then with the refresh token, the way soundcloud.com does. Each refresh token works only once, so after the app renews, the browser's copy stops working. If the browser renewed first, the app would be signed out. That's why you sign in with a private window and then close it.
+
+If SoundCloud stops accepting the sign-in, at launch or while you're using the app, the window says it has expired and **Sign In Again** takes you back to these steps. If you were only offline, you get **Try Again** instead.
+
+The app stores both tokens in your login keychain (service `com.github.orta.soundcloud-mac`) and replaces them after each renewal. Rocksky credentials, set under Settings → Scrobbling, are stored there too.
 
 By default builds are ad-hoc signed. macOS sees each rebuild as a new app, so the keychain asks for access again every time. To stop that, sign with a certificate you already have. List them with `security find-identity -v -p codesigning`, and put the name or SHA-1 hash of one in `macos/.sign-identity` (git-ignored), or set `SIGN_IDENTITY`. An Apple Development certificate works. Choose "Always Allow" once after switching, and the keychain won't ask again after rebuilds.
 
@@ -109,5 +114,4 @@ SwiftUI views ──► AppModel / PlayerModel (@Observable, main actor)
 ## Known Limitations
 
 - There's no seeking yet, so the progress bar is display-only. `AVPlayer` can seek, so it only needs a `seek` command through the controller.
-- The OAuth token from a browser session expires after 24 hours, after which you have to sign in again.
 - There's no prebuilt release. Distributing beyond your own Mac needs a Developer ID signature and notarization.

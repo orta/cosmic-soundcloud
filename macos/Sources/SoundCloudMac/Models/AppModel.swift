@@ -33,6 +33,9 @@ final class AppModel {
         case signedOut
         case signingIn
         case signedIn
+        /// SoundCloud stopped accepting the saved sign-in
+        case expired
+        /// Signing in failed for another reason, such as being offline
         case failed(String)
     }
 
@@ -43,8 +46,15 @@ final class AppModel {
     private(set) var auth: AuthState = .signedOut
     private(set) var me: User?
     @ObservationIgnored private var client: SoundCloudClient?
-    /// The last token tried, so a failed sign-in (e.g. while offline) can be retried.
-    @ObservationIgnored private var lastToken: String?
+    /// The client of the last sign-in, so a failed one (e.g. while offline) can be retried.
+    /// It holds the latest tokens: the ones signed in with may have been renewed already.
+    @ObservationIgnored private var signingInClient: SoundCloudClient?
+    /// Saves the tokens whenever the client renews them
+    @ObservationIgnored private var sessionStore: SessionStore?
+    /// Whether the sign-in in progress uses the tokens saved at an earlier launch
+    @ObservationIgnored private var signingInWithSavedTokens = false
+    /// Why SoundCloud turned down the tokens pasted into the sign-in screen
+    private(set) var signInError: String?
 
     // MARK: Navigation
 
@@ -80,41 +90,85 @@ final class AppModel {
         recentArtists = Preferences.recentArtists
 
         if let token = Keychain.read(.oauthToken) {
-            signIn(token: token)
+            start(token: token, refreshToken: Keychain.read(.refreshToken), saved: true)
         }
     }
 
     // MARK: Signing in and out
 
-    func signIn(token rawToken: String) {
+    /// Sign in with soundcloud.com's `oauth_token` cookie, pasted into the sign-in screen.
+    /// Its `oauth_refresh_token` cookie renews it, so the sign-in lasts beyond the day the
+    /// access token is good for.
+    func signIn(token: String, refreshToken: String?) {
+        start(token: token, refreshToken: refreshToken, saved: false)
+    }
+
+    private func start(token rawToken: String, refreshToken: String?, saved: Bool) {
         let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty, auth != .signingIn else { return }
-        lastToken = token
+
+        sessionStore?.invalidate()
+        let store = SessionStore(model: self)
+        sessionStore = store
+        signingInWithSavedTokens = saved
+        let client = SoundCloudClient.withRefreshToken(oauthToken: token, refreshToken: refreshToken, observer: store)
+        authenticate(client, store: store)
+    }
+
+    func retrySignIn() {
+        guard let signingInClient, let sessionStore else { return signOut() }
+        authenticate(signingInClient, store: sessionStore)
+    }
+
+    private func authenticate(_ client: SoundCloudClient, store: SessionStore) {
+        guard auth != .signingIn else { return }
+        signingInClient = client
+        signInError = nil
         auth = .signingIn
 
-        let client = SoundCloudClient(oauthToken: token)
         Task {
             do {
                 let me = try await client.me()
-                Keychain.save(token, for: .oauthToken)
+                store.save(from: client)
                 didSignIn(client: client, me: me)
+            } catch CoreError.Unauthorized {
+                signInWasRejected()
             } catch {
                 auth = .failed(error.localizedDescription)
             }
         }
     }
 
-    func retrySignIn() {
-        guard let lastToken else { return signOut() }
-        signIn(token: lastToken)
+    /// SoundCloud turned down the tokens being signed in with
+    private func signInWasRejected() {
+        if signingInWithSavedTokens {
+            auth = .expired
+        } else {
+            sessionStore?.invalidate()
+            sessionStore = nil
+            signingInClient = nil
+            signInError = "SoundCloud didn't accept those tokens. Log in again in a new private window and copy them from there."
+            auth = .signedOut
+        }
+    }
+
+    /// SoundCloud stopped accepting the sign-in while the app was using it. What's playing
+    /// carries on until signing in again.
+    func sessionWasRejected(by store: SessionStore) {
+        guard store === sessionStore, auth == .signedIn else { return }
+        auth = .expired
     }
 
     func signOut() {
         player.reset()
         player.setClient(nil)
+        sessionStore?.invalidate()
+        sessionStore = nil
         Keychain.delete(.oauthToken)
+        Keychain.delete(.refreshToken)
         client = nil
-        lastToken = nil
+        signingInClient = nil
+        signInError = nil
         me = nil
         likes = .empty
         history = .empty
