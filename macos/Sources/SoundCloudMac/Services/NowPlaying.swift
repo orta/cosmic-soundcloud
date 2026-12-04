@@ -38,8 +38,11 @@ final class NowPlaying {
             controller.previous()
             return .success
         }
-        // The audio engine can't seek yet
-        commands.changePlaybackPositionCommand.isEnabled = false
+        commands.changePlaybackPositionCommand.addTarget { event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            controller.seek(seconds: Float(event.positionTime))
+            return .success
+        }
     }
 
     func update(track: Track?, status: PlaybackStatus, position: Double) {

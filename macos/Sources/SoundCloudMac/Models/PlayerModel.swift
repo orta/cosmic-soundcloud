@@ -35,6 +35,21 @@ final class PlayerModel {
         }
     }
 
+    var shuffle: Bool {
+        didSet {
+            controller.setShuffle(on: shuffle)
+            Preferences.shuffle = shuffle
+        }
+    }
+
+    /// When the queue runs out, keep playing tracks SoundCloud suggests
+    var autoplay: Bool {
+        didSet {
+            controller.setAutoplay(on: autoplay)
+            Preferences.autoplay = autoplay
+        }
+    }
+
     /// Thread-safe: every call just queues a command for the Rust side.
     @ObservationIgnored let controller: PlaybackController
     @ObservationIgnored private let engine: AVPlaybackEngine
@@ -44,6 +59,8 @@ final class PlayerModel {
     init() {
         volume = Preferences.volume
         repeatMode = Preferences.repeatMode
+        shuffle = Preferences.shuffle
+        autoplay = Preferences.autoplay
         let engine = AVPlaybackEngine()
         let forwarder = EventForwarder()
         let controller = PlaybackController(observer: forwarder, output: AudioOutputBridge(engine: engine))
@@ -54,6 +71,8 @@ final class PlayerModel {
 
         controller.setVolume(volume: Float(volume))
         controller.setRepeatMode(mode: repeatMode)
+        controller.setShuffle(on: shuffle)
+        controller.setAutoplay(on: autoplay)
         nowPlaying.registerRemoteCommands(controller: controller)
         installSpaceBarShortcut()
     }
@@ -79,7 +98,38 @@ final class PlayerModel {
         controller.playIndex(index: UInt32(index))
     }
 
+    /// Queue `tracks` straight after the current one. With nothing queued, play them.
+    func playNext(_ tracks: [Track]) {
+        controller.playNext(tracks: tracks)
+    }
+
+    /// Queue `tracks` at the end. With nothing queued, play them.
+    func addToQueue(_ tracks: [Track]) {
+        controller.addToQueue(tracks: tracks)
+    }
+
+    func removeFromQueue(at index: Int) {
+        controller.removeFromQueue(index: UInt32(index))
+    }
+
+    /// Move one track in the queue, as `List.onMove` describes it: `destination` is the
+    /// position before the move, so moving down lands one before it.
+    func moveInQueue(from source: Int, to destination: Int) {
+        let target = destination > source ? destination - 1 : destination
+        guard target != source else { return }
+        controller.moveInQueue(from: UInt32(source), to: UInt32(target))
+    }
+
     func togglePlayPause() { controller.togglePlayPause() }
+
+    /// Jump within the current track.
+    func seek(to seconds: Double) {
+        position = seconds
+        controller.seek(seconds: Float(seconds))
+    }
+
+    /// A track is loaded and can be scrubbed
+    var canSeek: Bool { status == .playing || status == .paused }
     func next() { controller.next() }
     func previous() { controller.previous() }
     func reset() { controller.reset() }
@@ -110,6 +160,10 @@ final class PlayerModel {
             currentIndex = index.map(Int.init)
             position = 0
             errorMessage = nil
+        case let .queueUpdated(tracks, index):
+            // Same track, so the position and any error still apply
+            queue = tracks
+            currentIndex = index.map(Int.init)
         case let .indexChanged(index):
             currentIndex = Int(index)
             position = 0
@@ -117,9 +171,11 @@ final class PlayerModel {
         case let .status(status):
             self.status = status
         case let .position(seconds):
+            let jumped = abs(Double(seconds) - position) > 2
             position = Double(seconds)
-            // The system extrapolates elapsed time from the playback rate; no need to update
-            return
+            // The system extrapolates elapsed time from the playback rate, so Now Playing
+            // only needs to hear about jumps, as after seeking
+            guard jumped else { return }
         case let .drmProtected(trackUrl):
             // FairPlay tracks play here; this is the rare track offered only with Widevine/PlayReady
             errorMessage = "This track's DRM only works in a browser, so it was opened there."

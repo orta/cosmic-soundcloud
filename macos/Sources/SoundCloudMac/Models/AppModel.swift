@@ -314,6 +314,17 @@ final class AppModel {
 
     /// Fetch every track in an album or playlist and play it from the start.
     func playCollection(id: UInt64) {
+        withCollectionTracks(id: id) { [player] tracks in player.play(tracks, startingAt: 0) }
+    }
+
+    /// Queue every track in an album or playlist, after the current track (`next`) or at the end.
+    func queueCollection(id: UInt64, next: Bool) {
+        withCollectionTracks(id: id) { [player] tracks in
+            if next { player.playNext(tracks) } else { player.addToQueue(tracks) }
+        }
+    }
+
+    private func withCollectionTracks(id: UInt64, then use: @escaping @MainActor ([Track]) -> Void) {
         guard let client, loadingCollectionID == nil else { return }
         loadingCollectionID = id
         Task {
@@ -323,7 +334,7 @@ final class AppModel {
                 if tracks.isEmpty {
                     alert = AppAlert(title: "Nothing to Play", message: "None of the tracks in this playlist can be played.")
                 } else {
-                    player.play(tracks, startingAt: 0)
+                    use(tracks)
                 }
             } catch {
                 alert = AppAlert(title: "Couldn't Load Tracks", message: error.localizedDescription)

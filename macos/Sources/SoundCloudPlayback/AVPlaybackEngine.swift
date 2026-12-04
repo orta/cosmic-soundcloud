@@ -101,6 +101,16 @@ public final class AVPlaybackEngine {
         player.volume = volume
     }
 
+    public func seek(to seconds: Double) {
+        guard let item = player.currentItem else { return }
+        let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        Task {
+            guard await item.seek(to: time), player.currentItem === item else { return }
+            let now = player.currentTime()
+            if now.isNumeric { report(.position(seconds: Float(now.seconds))) }
+        }
+    }
+
     private func timeControlStatusChanged(_ status: AVPlayer.TimeControlStatus) {
         guard player.currentItem != nil else { return }
         switch status {
@@ -152,6 +162,7 @@ public final class AudioOutputBridge: AudioOutput, @unchecked Sendable {
     public func resume() { onMain { $0.resume() } }
     public func stop() { onMain { $0.stop() } }
     public func setVolume(volume: Float) { onMain { $0.setVolume(volume) } }
+    public func seek(seconds: Float) { onMain { $0.seek(to: Double(seconds)) } }
 
     private func onMain(_ work: @escaping @MainActor @Sendable (AVPlaybackEngine) -> Void) {
         let engine = engine

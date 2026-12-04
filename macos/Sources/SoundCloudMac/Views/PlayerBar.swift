@@ -7,6 +7,8 @@ import SwiftUI
 struct PlayerBar: View {
     @Environment(AppModel.self) private var app
     @Environment(PlayerModel.self) private var player
+    /// Where the progress slider is being dragged to, until it's let go
+    @State private var scrubPosition: Double?
 
     var body: some View {
         HStack(spacing: 16) {
@@ -87,12 +89,24 @@ struct PlayerBar: View {
                 .lineLimit(1)
                 .help(message)
         } else if let track = player.currentTrack {
+            let shown = scrubPosition ?? min(player.position, track.duration)
             HStack(spacing: 8) {
-                Text(Format.duration(seconds: player.position))
+                Text(Format.duration(seconds: shown))
                     .frame(width: 48, alignment: .trailing)
-                ProgressView(value: min(player.position, track.duration), total: max(track.duration, 1))
-                    .progressViewStyle(.linear)
-                    .tint(.soundCloud)
+                Slider(
+                    value: Binding(get: { shown }, set: { scrubPosition = $0 }),
+                    in: 0...max(track.duration, 1)
+                ) { editing in
+                    // Seek once, on letting go
+                    if !editing, let target = scrubPosition {
+                        player.seek(to: target)
+                        scrubPosition = nil
+                    }
+                }
+                .controlSize(.mini)
+                .tint(.soundCloud)
+                .disabled(!player.canSeek)
+                .help("Drag to move through the track")
                 Text(Format.duration(seconds: track.duration))
                     .frame(width: 48, alignment: .leading)
             }
@@ -107,6 +121,14 @@ struct PlayerBar: View {
     private var trailingControls: some View {
         @Bindable var player = player
         return HStack(spacing: 14) {
+            Button {
+                player.shuffle.toggle()
+            } label: {
+                Image(systemName: "shuffle")
+                    .foregroundStyle(player.shuffle ? Color.soundCloud : Color.secondary)
+            }
+            .help(player.shuffle ? "Shuffle is on" : "Shuffle is off")
+
             Button(action: player.cycleRepeatMode) {
                 Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
                     .foregroundStyle(player.repeatMode == .off ? Color.secondary : Color.soundCloud)

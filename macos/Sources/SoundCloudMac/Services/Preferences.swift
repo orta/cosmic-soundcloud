@@ -9,6 +9,8 @@ enum Preferences {
     private enum Key {
         static let volume = "volume"
         static let repeatMode = "repeatMode"
+        static let shuffle = "shuffle"
+        static let autoplay = "autoplay"
         static let recentArtists = "recentArtists"
     }
 
@@ -36,6 +38,17 @@ enum Preferences {
             }
             defaults.set(value, forKey: Key.repeatMode)
         }
+    }
+
+    static var shuffle: Bool {
+        get { defaults.bool(forKey: Key.shuffle) }
+        set { defaults.set(newValue, forKey: Key.shuffle) }
+    }
+
+    /// Keep playing suggested tracks when the queue runs out. On unless turned off.
+    static var autoplay: Bool {
+        get { defaults.object(forKey: Key.autoplay) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: Key.autoplay) }
     }
 
     static var recentArtists: [RecentArtist] {

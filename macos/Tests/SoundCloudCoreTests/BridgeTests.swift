@@ -38,6 +38,7 @@ private final class RecordingOutput: AudioOutput, @unchecked Sendable {
     func resume() { record("resume") }
     func stop() { record("stop") }
     func setVolume(volume: Float) { record("volume \(volume)") }
+    func seek(seconds: Float) { record("seek \(seconds)") }
 
     private func record(_ call: String) { lock.withLock { recorded.append(call) } }
 }
@@ -91,6 +92,29 @@ private func makeTrack(id: UInt64) -> Track {
     let arrived = await observer.wait { $0.contains(.status(status: .paused)) }
     #expect(arrived, "events: \(observer.events)")
     #expect(observer.events == [.status(status: .playing), .position(seconds: 12.5), .status(status: .paused)])
+}
+
+@Test func seekingReachesTheOutputOnlyWhileATrackIsLoaded() async {
+    let observer = RecordingObserver()
+    let output = RecordingOutput()
+    let controller = PlaybackController(observer: observer, output: output)
+
+    // Nothing is playing, so there's nothing to seek in. Commands are handled in order, so
+    // once the reset after it is done, so is the seek.
+    controller.seek(seconds: 10)
+    controller.reset()
+    let reset = await observer.wait { $0.contains(.queueChanged(tracks: [], index: nil)) }
+    #expect(reset, "events: \(observer.events)")
+
+    controller.report(event: .playing)
+    let playing = await observer.wait { $0.contains(.status(status: .playing)) }
+    #expect(playing, "events: \(observer.events)")
+    controller.seek(seconds: 30)
+
+    let arrived = await observer.wait { $0.contains(.position(seconds: 30)) }
+    #expect(arrived, "events: \(observer.events)")
+    #expect(!output.calls.contains("seek 10.0"), "calls: \(output.calls)")
+    #expect(output.calls.last == "seek 30.0", "calls: \(output.calls)")
 }
 
 @Test func coreErrorUsesRustMessages() {

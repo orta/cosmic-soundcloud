@@ -26,3 +26,6 @@ m3u8-rs = "6"
 
 # Cache directory
 dirs = "6"
+
+# Shuffling the play queue
+fastrand = "2"

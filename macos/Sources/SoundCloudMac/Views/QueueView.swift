@@ -3,7 +3,7 @@
 import SoundCloudCore
 import SwiftUI
 
-/// The play queue, shown in the inspector. Click a track to jump to it.
+/// The play queue, shown in the inspector. Click a track to jump to it, drag to reorder.
 struct QueueView: View {
     @Environment(PlayerModel.self) private var player
 
@@ -29,6 +29,24 @@ struct QueueView: View {
                                 player.playQueueItem(at: index)
                             }
                             .id(index)
+                            .contextMenu {
+                                Button("Play") { player.playQueueItem(at: index) }
+                                Button("Remove from Queue") { player.removeFromQueue(at: index) }
+                                    .disabled(index == player.currentIndex)
+                            }
+                        }
+                        .onMove { source, destination in
+                            guard let from = source.first else { return }
+                            player.moveInQueue(from: from, to: destination)
+                        }
+
+                        if player.autoplay, player.repeatMode != .all {
+                            Label("Similar tracks play after these", systemImage: "infinity")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .moveDisabled(true)
                         }
                     }
                     .listStyle(.plain)

@@ -5,8 +5,9 @@ A native SoundCloud client for the COSMIC desktop environment, with a SwiftUI si
 ## Features
 
 - Browse your SoundCloud library with your liked tracks and listening history
-- Play tracks with a built-in audio player (with playlist support and auto-advancement)
 - Search for tracks, albums and artists
+- Play tracks with a built-in audio player: seeking, shuffle, repeat, and a queue you can add to and edit
+- Keep playing similar tracks, which SoundCloud suggests, when the queue runs out
 - View artist pages with their albums and tracks
 - Quick access to recently visited artists in the sidebar
 - Scrobble to [Rocksky](https://rocksky.app), signing in with your Bluesky account
@@ -82,7 +83,7 @@ The app uses a background audio player thread that receives commands via async c
 
 1. Stream URL Resolution: When you play a track, the app requests stream URLs from SoundCloud's API. Tracks have multiple "transcodings" (stream formats). Since SoundCloud dropped MP3 and Opus at the end of 2025, these are normally AAC over HLS (`aac_160k`, `aac_96k`, plus `aac_256k` for Go+). The app picks the best unencrypted one: full track over preview, then higher quality, then HLS over progressive.
 
-2. Audio Player: The [`AudioPlayer`](crates/soundcloud-core/src/audio/player.rs) runs in a dedicated thread using [rodio][rodio] for audio output. It communicates with the app via `AudioCommand` and `AudioEvent` message channels. On macOS, the [`PlaybackController`](crates/soundcloud-core/src/playback.rs) sits in front of it and handles the queue, preloading and scrobbling.
+2. Audio Player: The [`AudioPlayer`](crates/soundcloud-core/src/audio/player.rs) runs in a dedicated thread using [rodio][rodio] for audio output. It communicates with the app via `AudioCommand` and `AudioEvent` message channels. The [`PlaybackController`](crates/soundcloud-core/src/playback.rs) sits in front of it in both apps and handles the queue, preloading, autoplay and scrobbling.
 
 3. Stream Types:
 

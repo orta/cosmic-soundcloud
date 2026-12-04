@@ -238,6 +238,8 @@ struct AlbumMenuItems: View {
 
     var body: some View {
         Button("Play") { app.playCollection(id: album.id) }
+        Button("Play Next") { app.queueCollection(id: album.id, next: true) }
+        Button("Add to Queue") { app.queueCollection(id: album.id, next: false) }
         Divider()
         if showsArtist {
             Button("Go to \(album.user.username)") { app.showArtist(album.user) }

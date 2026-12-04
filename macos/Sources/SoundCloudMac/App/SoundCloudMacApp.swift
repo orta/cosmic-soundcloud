@@ -104,11 +104,14 @@ private struct ControlsMenuItems: View {
 
         Divider()
 
+        Toggle("Shuffle", isOn: $player.shuffle)
+            .keyboardShortcut("s", modifiers: [.command, .option])
         Picker("Repeat", selection: $player.repeatMode) {
             Text("Off").tag(RepeatMode.off)
             Text("All").tag(RepeatMode.all)
             Text("One").tag(RepeatMode.one)
         }
+        Toggle("Autoplay Similar Tracks", isOn: $player.autoplay)
 
         Divider()
 

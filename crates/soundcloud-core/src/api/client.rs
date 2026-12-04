@@ -482,6 +482,14 @@ impl SoundCloudClient {
             .await
     }
 
+    /// The tracks SoundCloud suggests after this one, as on its "Related tracks" list
+    pub async fn get_related_tracks(&self, track_id: u64) -> Result<Vec<Track>, ApiError> {
+        let (tracks, _) = self
+            .get_page(&format!("/tracks/{track_id}/related?limit=20&linked_partitioning=1"), None)
+            .await?;
+        Ok(tracks)
+    }
+
     /// Get recommended/featured playlists (uses the mixed selections endpoint)
     pub async fn get_recommendations(&self) -> Result<Vec<Playlist>, ApiError> {
         // Use the discover/sets endpoint which returns curated playlists

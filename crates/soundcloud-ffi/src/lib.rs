@@ -794,6 +794,9 @@ impl From<sc::playback::PlaybackStatus> for PlaybackStatus {
 pub enum PlayerEvent {
     /// The queue was replaced. `index` is the current track (`None` once the queue is cleared).
     QueueChanged { tracks: Vec<Track>, index: Option<u32> },
+    /// The queue was edited, shuffled or extended by autoplay. The current track hasn't
+    /// changed, though its `index` may have.
+    QueueUpdated { tracks: Vec<Track>, index: Option<u32> },
     /// A different track in the current queue became current.
     IndexChanged { index: u32 },
     Status { status: PlaybackStatus },
@@ -816,6 +819,9 @@ impl From<sc::playback::PlayerEvent> for PlayerEvent {
         match event {
             E::QueueChanged { tracks, index } => {
                 Self::QueueChanged { tracks: into_vec(tracks), index: index.map(to_u32) }
+            }
+            E::QueueUpdated { tracks, index } => {
+                Self::QueueUpdated { tracks: into_vec(tracks), index: index.map(to_u32) }
             }
             E::IndexChanged(index) => Self::IndexChanged { index: to_u32(index) },
             E::Status(status) => Self::Status { status: status.into() },
@@ -847,6 +853,8 @@ pub trait AudioOutput: Send + Sync {
     fn stop(&self);
     /// 0.0 to 1.0
     fn set_volume(&self, volume: f32);
+    /// Jump to `seconds` into the current track
+    fn seek(&self, seconds: f32);
 }
 
 /// What an [`AudioOutput`] is doing.
@@ -913,6 +921,7 @@ impl PlaybackController {
                     AudioCommand::Resume => output.resume(),
                     AudioCommand::Stop => output.stop(),
                     AudioCommand::SetVolume(volume) => output.set_volume(volume),
+                    AudioCommand::Seek(seconds) => output.seek(seconds),
                     // Not sent: the backend says it can't preload
                     AudioCommand::Preload { .. } => {}
                 }
@@ -955,6 +964,11 @@ impl PlaybackController {
         self.inner.play_queue(into_vec(tracks), index as usize);
     }
 
+    /// Jump to `seconds` into the current track.
+    pub fn seek(&self, seconds: f32) {
+        self.inner.seek(seconds);
+    }
+
     /// Play another track in the current queue.
     pub fn play_index(&self, index: u32) {
         self.inner.play_index(index as usize);
@@ -992,5 +1006,35 @@ impl PlaybackController {
 
     pub fn set_repeat_mode(&self, mode: RepeatMode) {
         self.inner.set_repeat_mode(mode.into());
+    }
+
+    /// Shuffle the queue (and queues played from now on), or put it back in order.
+    pub fn set_shuffle(&self, on: bool) {
+        self.inner.set_shuffle(on);
+    }
+
+    /// When the queue runs out, keep playing tracks SoundCloud suggests.
+    pub fn set_autoplay(&self, on: bool) {
+        self.inner.set_autoplay(on);
+    }
+
+    /// Queue `tracks` straight after the current one. With nothing queued, play them.
+    pub fn play_next(&self, tracks: Vec<Track>) {
+        self.inner.play_next(into_vec(tracks));
+    }
+
+    /// Queue `tracks` at the end. With nothing queued, play them.
+    pub fn add_to_queue(&self, tracks: Vec<Track>) {
+        self.inner.add_to_queue(into_vec(tracks));
+    }
+
+    /// Take a track out of the queue. The current track can't be removed.
+    pub fn remove_from_queue(&self, index: u32) {
+        self.inner.remove_from_queue(index as usize);
+    }
+
+    /// Move the track at `from` in the queue so it ends up at `to`.
+    pub fn move_in_queue(&self, from: u32, to: u32) {
+        self.inner.move_in_queue(from as usize, to as usize);
     }
 }

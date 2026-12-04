@@ -65,6 +65,8 @@ pub enum AudioCommand {
     Stop,
     /// Set volume (0.0 to 1.0)
     SetVolume(f32),
+    /// Jump to this many seconds into the current track
+    Seek(f32),
 }
 
 /// Events emitted by the audio player
@@ -101,10 +103,6 @@ pub struct AudioPlayer {
     volume: f32,
     event_tx: mpsc::Sender<AudioEvent>,
     http_client: Client,
-    /// Time when playback started (for position tracking)
-    playback_start: Option<std::time::Instant>,
-    /// Accumulated time from before pause (for accurate position after pause/resume)
-    accumulated_time: f32,
     /// Whether currently paused
     is_paused: bool,
 }
@@ -150,8 +148,6 @@ impl AudioPlayer {
                 volume: 0.8,
                 event_tx: evt_tx.clone(),
                 http_client: Client::new(),
-                playback_start: None,
-                accumulated_time: 0.0,
                 is_paused: false,
             };
 
@@ -193,6 +189,9 @@ impl AudioPlayer {
                                 Some(AudioCommand::SetVolume(vol)) => {
                                     player.set_volume(vol);
                                 }
+                                Some(AudioCommand::Seek(seconds)) => {
+                                    player.seek(seconds).await;
+                                }
                                 None => break, // Channel closed
                             }
                         }
@@ -204,17 +203,16 @@ impl AudioPlayer {
                             {
                                 eprintln!("Track finished playing");
                                 was_playing = false;
-                                player.playback_start = None;
-                                player.accumulated_time = 0.0;
                                 let _ = player.event_tx.send(AudioEvent::Finished).await;
                             }
 
                             // Emit position update if playing
-                            if was_playing && !player.is_paused {
-                                if let Some(start) = player.playback_start {
-                                    let elapsed = start.elapsed().as_secs_f32() + player.accumulated_time;
-                                    let _ = player.event_tx.send(AudioEvent::Position(elapsed)).await;
-                                }
+                            if was_playing
+                                && !player.is_paused
+                                && let Some(sink) = &player.sink
+                            {
+                                let position = sink.get_pos().as_secs_f32();
+                                let _ = player.event_tx.send(AudioEvent::Position(position)).await;
                             }
                         }
                     }
@@ -357,8 +355,6 @@ impl AudioPlayer {
         sink.set_volume(self.volume);
         sink.append(source);
         self.sink = Some(sink);
-        self.playback_start = Some(std::time::Instant::now());
-        self.accumulated_time = 0.0;
         self.is_paused = false;
         let _ = self.event_tx.send(AudioEvent::Playing).await;
     }
@@ -445,10 +441,6 @@ impl AudioPlayer {
     async fn pause(&mut self) {
         if let Some(sink) = &self.sink {
             sink.pause();
-            // Track accumulated time before pause
-            if let Some(start) = self.playback_start.take() {
-                self.accumulated_time += start.elapsed().as_secs_f32();
-            }
             self.is_paused = true;
             let _ = self.event_tx.send(AudioEvent::Paused).await;
         }
@@ -457,8 +449,6 @@ impl AudioPlayer {
     async fn resume(&mut self) {
         if let Some(sink) = &self.sink {
             sink.play();
-            // Restart the timer from now
-            self.playback_start = Some(std::time::Instant::now());
             self.is_paused = false;
             let _ = self.event_tx.send(AudioEvent::Playing).await;
         }
@@ -467,10 +457,20 @@ impl AudioPlayer {
     async fn stop(&mut self) {
         if let Some(sink) = self.sink.take() {
             sink.stop();
-            self.playback_start = None;
-            self.accumulated_time = 0.0;
             self.is_paused = false;
             let _ = self.event_tx.send(AudioEvent::Stopped).await;
+        }
+    }
+
+    /// Jump within the current track. Waits (briefly) for the output to make the jump.
+    async fn seek(&mut self, seconds: f32) {
+        let Some(sink) = &self.sink else { return };
+        match sink.try_seek(std::time::Duration::from_secs_f32(seconds.max(0.0))) {
+            Ok(()) => {
+                let position = sink.get_pos().as_secs_f32();
+                let _ = self.event_tx.send(AudioEvent::Position(position)).await;
+            }
+            Err(e) => eprintln!("[audio] Couldn't seek to {seconds}s: {e}"),
         }
     }
 

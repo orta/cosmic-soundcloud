@@ -112,10 +112,9 @@ SwiftUI views ──► AppModel / PlayerModel (@Observable, main actor)
 - The volume slider sets the app's volume rather than the system volume.
 - Rocksky credentials live in the keychain instead of a config file.
 - There's a Claude page for recommendations. Its logic is in the core (`claude`, `matching`), so the COSMIC app could add one too.
-- Repeat (off/all/one) is available from the player bar and the Controls menu.
+- The queue can be reordered by dragging.
 - Tracks are scrobbled once they actually start playing, rather than when they're requested.
 
 ## Known Limitations
 
-- There's no seeking yet, so the progress bar is display-only. `AVPlayer` can seek, so it only needs a `seek` command through the controller.
 - There's no prebuilt release. Distributing beyond your own Mac needs a Developer ID signature and notarization.
