@@ -8,6 +8,7 @@ A native SoundCloud client for the COSMIC desktop environment, with a SwiftUI si
 - Play tracks with a built-in audio player (with playlist support and auto-advancement)
 - View artist pages with their albums and tracks
 - Quick access to recently visited artists in the sidebar
+- Scrobble to [Rocksky](https://rocksky.app), signing in with your Bluesky account
 
 ![Library Overview](images/library.png)
 

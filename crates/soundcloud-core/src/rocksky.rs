@@ -3,11 +3,22 @@
 //! Rocksky scrobbling integration.
 //!
 //! Rocksky is a Last.fm-compatible scrobbling service.
-//! Docs: https://docs.rocksky.app/migrating-to-rocksky-scrobble-api-957839m0
+//! Docs: https://docs.rocksky.app/migrations/from-lastfm.md
+//!
+//! Scrobbling needs three things. The API key and shared secret come from
+//! rocksky.app/apikeys. The session key comes from signing in with [`Login`].
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::Client;
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 const BASE_URL: &str = "https://audioscrobbler.rocksky.app/2.0";
 
@@ -174,6 +185,281 @@ pub fn current_timestamp() -> u64 {
         .as_secs()
 }
 
+// === Signing in ===
+
+/// Rocksky's account API, which starts the sign-in
+const ACCOUNT_API: &str = "https://api.rocksky.app";
+
+/// Once the user approves the sign-in, rocksky.app's page sends the session key to
+/// `http://localhost:6996/token`. The port is fixed in that page, and `rocksky login`
+/// listens on it too.
+pub const LOGIN_PORT: u16 = 6996;
+
+/// How long to wait for the user to approve, before giving the port back
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How long one connection to the listener may take to send its request
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+pub enum LoginError {
+    /// Not a handle, such as `name.bsky.social`
+    InvalidHandle,
+    /// Something else is using the port, perhaps `rocksky login`
+    PortInUse,
+    /// Rocksky couldn't be reached, or wouldn't start the sign-in
+    Request(String),
+    /// The user didn't approve within [`LOGIN_TIMEOUT`]
+    TimedOut,
+    Io(std::io::Error),
+}
+
+impl fmt::Display for LoginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidHandle => write!(f, "Enter your Bluesky handle, such as name.bsky.social."),
+            Self::PortInUse => write!(
+                f,
+                "Port {LOGIN_PORT} is in use, so the session key can't be received. Is `rocksky login` running?"
+            ),
+            Self::Request(message) => write!(f, "{message}"),
+            Self::TimedOut => write!(f, "The sign-in wasn't approved in time. Try again."),
+            Self::Io(error) => write!(f, "Couldn't wait for the session key: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for LoginError {}
+
+/// A sign-in to Rocksky, done the way `rocksky login` does it:
+///
+/// 1. Listen on `localhost:`[`LOGIN_PORT`].
+/// 2. Send the handle to `api.rocksky.app/login` with `cli: true`, which answers with an
+///    AT Protocol page where the user approves Rocksky.
+/// 3. The user approves in their browser. rocksky.app's page then POSTs
+///    `{"token": "<session key>"}` to the listener.
+///
+/// Rocksky's session keys are JWTs naming the user's DID. With `cli: true` it issues one
+/// that doesn't expire, rather than one that lasts a week.
+pub struct Login {
+    /// The handle, tidied (no `@`, lowercase, `.bsky.social` added if no domain was given)
+    pub handle: String,
+    /// Open this in the user's browser
+    pub authorize_url: String,
+    listener: TokenListener,
+}
+
+impl Login {
+    /// Start listening for the session key, and ask Rocksky where the user approves.
+    pub async fn start(handle: &str) -> Result<Self, LoginError> {
+        Self::start_with(&Client::new(), handle, ACCOUNT_API, LOGIN_PORT).await
+    }
+
+    async fn start_with(http: &Client, handle: &str, api: &str, port: u16) -> Result<Self, LoginError> {
+        let handle = tidy_handle(handle).ok_or(LoginError::InvalidHandle)?;
+        // Listen first, so a busy port is reported before the browser opens
+        let listener = TokenListener::bind(port).await?;
+        let authorize_url = request_authorize_url(http, api, &handle).await?;
+        Ok(Self { handle, authorize_url, listener })
+    }
+
+    /// Wait for the session key, which arrives once the user approves in the browser.
+    pub async fn session_key(self) -> Result<String, LoginError> {
+        tokio::time::timeout(LOGIN_TIMEOUT, self.listener.receive())
+            .await
+            .map_err(|_| LoginError::TimedOut)?
+    }
+}
+
+/// `@Name.bsky.social ` → `name.bsky.social`, and `name` → `name.bsky.social`
+fn tidy_handle(handle: &str) -> Option<String> {
+    let handle = handle.trim().trim_start_matches('@').to_lowercase();
+    let valid = !handle.is_empty()
+        && handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !handle.starts_with('.')
+        && !handle.ends_with('.')
+        && !handle.contains("..");
+    if !valid {
+        return None;
+    }
+    Some(if handle.contains('.') { handle } else { format!("{handle}.bsky.social") })
+}
+
+async fn request_authorize_url(http: &Client, api: &str, handle: &str) -> Result<String, LoginError> {
+    let response = http
+        .post(format!("{api}/login"))
+        .json(&serde_json::json!({ "handle": handle, "cli": true }))
+        .send()
+        .await
+        .map_err(|e| LoginError::Request(format!("Couldn't reach Rocksky: {e}")))?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    let url = body.trim();
+    if !status.is_success() {
+        return Err(LoginError::Request(format!("Rocksky couldn't start the sign-in for {handle}: {url}")));
+    }
+    // This gets opened in a browser, so it had better be a web page
+    if !url.starts_with("https://") || !url.contains("authorize") {
+        return Err(LoginError::Request(format!("Rocksky answered with something unexpected: {url}")));
+    }
+    Ok(url.to_string())
+}
+
+/// The DID a Rocksky session key belongs to, or `None` when it isn't a Rocksky session key.
+/// The signature isn't checked: only Rocksky can do that.
+#[must_use]
+pub fn session_key_did(session_key: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Claims {
+        did: String,
+    }
+    let mut parts = session_key.trim().split('.');
+    let (Some(_header), Some(payload), Some(_signature), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+    claims.did.starts_with("did:").then_some(claims.did)
+}
+
+/// Receives the session key that rocksky.app's page sends to localhost.
+struct TokenListener {
+    listeners: Vec<TcpListener>,
+}
+
+impl TokenListener {
+    async fn bind(port: u16) -> Result<Self, LoginError> {
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.map_err(|e| match e.kind() {
+            std::io::ErrorKind::AddrInUse => LoginError::PortInUse,
+            _ => LoginError::Io(e),
+        })?;
+        let port = v4.local_addr().map_err(LoginError::Io)?.port();
+        let mut listeners = vec![v4];
+        // Browsers may look up localhost as ::1. Without IPv6 they use 127.0.0.1.
+        if let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+            listeners.push(v6);
+        }
+        Ok(Self { listeners })
+    }
+
+    #[cfg(test)]
+    fn port(&self) -> u16 {
+        self.listeners[0].local_addr().unwrap().port()
+    }
+
+    /// Answer requests until one delivers a session key. Dropping this future stops listening.
+    async fn receive(self) -> Result<String, LoginError> {
+        let (tokens, mut received) = mpsc::channel(1);
+        // Dropping these aborts the listeners and their connections
+        let mut tasks = JoinSet::new();
+        for listener in self.listeners {
+            let tokens = tokens.clone();
+            tasks.spawn(async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    while connections.try_join_next().is_some() {}
+                    let Ok((socket, _)) = listener.accept().await else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let tokens = tokens.clone();
+                    // Each on its own, so a browser's idle preconnection can't hold up the rest
+                    connections.spawn(async move {
+                        if let Ok(Some(token)) = tokio::time::timeout(REQUEST_TIMEOUT, answer(socket)).await {
+                            let _ = tokens.send(token).await;
+                        }
+                    });
+                }
+            });
+        }
+        drop(tokens);
+        received.recv().await.ok_or_else(|| LoginError::Request("Stopped listening for the session key.".into()))
+    }
+}
+
+/// Answer one request, returning the session key if it delivered one.
+///
+/// The request comes from rocksky.app's page, so it's cross-origin: the browser first asks
+/// with an `OPTIONS` preflight whether it may POST JSON here.
+async fn answer(mut socket: TcpStream) -> Option<String> {
+    let request = read_request(&mut socket).await?;
+    let (status, body, token) = match (request.method.as_str(), request.path.as_str()) {
+        ("OPTIONS", _) => ("204 No Content", "", None),
+        ("POST", "/token") => {
+            #[derive(serde::Deserialize)]
+            struct Body {
+                token: String,
+            }
+            match serde_json::from_slice::<Body>(&request.body) {
+                Ok(Body { token }) if session_key_did(&token).is_some() => ("200 OK", r#"{"ok":1}"#, Some(token)),
+                _ => ("400 Bad Request", r#"{"ok":0}"#, None),
+            }
+        }
+        _ => ("404 Not Found", "", None),
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\n\
+         access-control-allow-origin: *\r\n\
+         access-control-allow-methods: POST, OPTIONS\r\n\
+         access-control-allow-headers: content-type\r\n\
+         access-control-allow-private-network: true\r\n\
+         content-type: application/json\r\n\
+         content-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.shutdown().await;
+    token
+}
+
+struct Request {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+/// Read one HTTP/1.1 request. `None` if it's malformed or too big for a session key.
+async fn read_request(socket: &mut TcpStream) -> Option<Request> {
+    const MAX: usize = 64 * 1024;
+    let mut data = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = std::str::from_utf8(&data[..end]).ok()?;
+            let mut lines = head.split("\r\n");
+            let mut request_line = lines.next()?.split(' ');
+            let method = request_line.next()?.to_string();
+            let path = request_line.next()?.to_string();
+            let length = lines
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                .map_or(Some(0), |(_, value)| value.trim().parse::<usize>().ok())?;
+            if length > MAX {
+                return None;
+            }
+            let body_start = end + 4;
+            while data.len() < body_start + length {
+                let read = socket.read(&mut buffer).await.ok()?;
+                if read == 0 {
+                    return None;
+                }
+                data.extend_from_slice(&buffer[..read]);
+            }
+            let body = data[body_start..body_start + length].to_vec();
+            return Some(Request { method, path, body });
+        }
+        if data.len() > MAX {
+            return None;
+        }
+        let read = socket.read(&mut buffer).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        data.extend_from_slice(&buffer[..read]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +472,98 @@ mod tests {
             md5_hex(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"),
             "57edf4a22be3c955ac49da2e2107b67a"
         );
+    }
+
+    /// A session key shaped like Rocksky's (its signature isn't checked here)
+    fn session_key(did: &str) -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"did":"{did}","exp":32503680000}}"#));
+        format!("{header}.{payload}.signature")
+    }
+
+    #[test]
+    fn tidies_handles() {
+        assert_eq!(tidy_handle(" @Orta.io "), Some("orta.io".into()));
+        assert_eq!(tidy_handle("orta"), Some("orta.bsky.social".into()));
+        assert_eq!(tidy_handle("name.bsky.social"), Some("name.bsky.social".into()));
+        for invalid in ["", "@", "na me.bsky.social", ".orta.io", "orta.io.", "orta..io", "orta.io/x"] {
+            assert_eq!(tidy_handle(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn reads_the_did_from_a_session_key() {
+        assert_eq!(session_key_did(&session_key("did:plc:abc")), Some("did:plc:abc".into()));
+        assert_eq!(session_key_did(&format!(" {}\n", session_key("did:plc:abc"))), Some("did:plc:abc".into()));
+        assert_eq!(session_key_did(&session_key("someone")), None);
+        assert_eq!(session_key_did("not-a-jwt"), None);
+        assert_eq!(session_key_did("a.b.c.d"), None);
+    }
+
+    #[tokio::test]
+    async fn receives_the_session_key_from_the_browser() {
+        let (api, requests) =
+            crate::api::test_server::serve(vec![(200, "https://bsky.social/oauth/authorize?request_uri=x\n".into())]).await;
+        let http = Client::new();
+        let login = Login::start_with(&http, "@Name.bsky.social", &api, 0).await.unwrap();
+        assert_eq!(login.handle, "name.bsky.social");
+        assert_eq!(login.authorize_url, "https://bsky.social/oauth/authorize?request_uri=x");
+        let sent: serde_json::Value = serde_json::from_str(&requests.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent, serde_json::json!({ "handle": "name.bsky.social", "cli": true }));
+
+        let url = format!("http://127.0.0.1:{}/token", login.listener.port());
+        let waiting = tokio::spawn(login.session_key());
+
+        // What rocksky.app's page does: a CORS preflight, then the POST
+        let preflight = http
+            .request(reqwest::Method::OPTIONS, &url)
+            .header("origin", "https://rocksky.app")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type")
+            .header("access-control-request-private-network", "true")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), 204);
+        assert_eq!(preflight.headers()["access-control-allow-origin"], "*");
+        assert_eq!(preflight.headers()["access-control-allow-private-network"], "true");
+
+        // Something that isn't a session key is refused, and the wait goes on
+        let junk = http.post(&url).json(&serde_json::json!({ "token": "junk" })).send().await.unwrap();
+        assert_eq!(junk.status(), 400);
+        assert!(!waiting.is_finished());
+
+        let key = session_key("did:plc:abc");
+        let delivered = http.post(&url).json(&serde_json::json!({ "token": key })).send().await.unwrap();
+        assert_eq!(delivered.status(), 200);
+        assert_eq!(delivered.headers()["access-control-allow-origin"], "*");
+        assert_eq!(waiting.await.unwrap().unwrap(), key);
+
+        // Once the key has arrived, nothing is listening
+        assert!(http.post(&url).send().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reports_when_rocksky_refuses_the_handle() {
+        let (api, _) = crate::api::test_server::serve(vec![(400, "Invalid handle".into())]).await;
+        let error = Login::start_with(&Client::new(), "nobody.example", &api, 0).await.err().unwrap();
+        assert!(matches!(&error, LoginError::Request(message) if message.contains("Invalid handle")), "{error}");
+    }
+
+    #[tokio::test]
+    async fn refuses_to_open_anything_but_a_web_page() {
+        let (api, _) = crate::api::test_server::serve(vec![(200, "file:///etc/authorize".into())]).await;
+        let error = Login::start_with(&Client::new(), "name.bsky.social", &api, 0).await.err().unwrap();
+        assert!(matches!(error, LoginError::Request(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn reports_a_busy_port_before_asking_rocksky() {
+        let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = taken.local_addr().unwrap().port();
+        // No API server: the port is checked first
+        let error = Login::start_with(&Client::new(), "name.bsky.social", "http://127.0.0.1:9", port).await.err().unwrap();
+        assert!(matches!(error, LoginError::PortInUse), "{error}");
     }
 
     #[test]

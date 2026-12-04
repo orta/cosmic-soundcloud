@@ -62,6 +62,8 @@ pub enum CoreError {
     NoStream,
     /// Asking Claude failed (not installed, not signed in, a bad answer, ...)
     Claude { message: String },
+    /// Signing in to Rocksky failed
+    Rocksky { message: String },
     /// The request was cancelled
     Cancelled,
     Internal { message: String },
@@ -75,7 +77,7 @@ impl fmt::Display for CoreError {
             Self::Network { message } => write!(f, "Couldn't reach SoundCloud: {message}"),
             Self::Decode { message } => write!(f, "Unexpected response from SoundCloud: {message}"),
             Self::NoStream => write!(f, "This track has no playable stream."),
-            Self::Claude { message } => write!(f, "{message}"),
+            Self::Claude { message } | Self::Rocksky { message } => write!(f, "{message}"),
             Self::Cancelled => write!(f, "Cancelled."),
             Self::Internal { message } => write!(f, "Internal error: {message}"),
         }
@@ -101,6 +103,12 @@ impl From<sc::api::ApiError> for CoreError {
 impl From<sc::claude::ClaudeError> for CoreError {
     fn from(error: sc::claude::ClaudeError) -> Self {
         Self::Claude { message: error.to_string() }
+    }
+}
+
+impl From<sc::rocksky::LoginError> for CoreError {
+    fn from(error: sc::rocksky::LoginError) -> Self {
+        Self::Rocksky { message: error.to_string() }
     }
 }
 
@@ -650,6 +658,74 @@ impl ClaudeQuestion {
     pub fn cancel(&self) {
         self.cancelled.send_replace(true);
     }
+}
+
+// === Rocksky ===
+
+/// Signing in to Rocksky to get a session key for scrobbling.
+///
+/// Call [`start`](Self::start) and open the URL it returns in the browser, then await
+/// [`session_key`](Self::session_key), which arrives once the user approves there. Swift
+/// task cancellation doesn't reach Rust, so call [`cancel`](Self::cancel) to stop waiting
+/// and free the port.
+#[derive(uniffi::Object)]
+pub struct RockskySignIn {
+    login: tokio::sync::Mutex<Option<sc::rocksky::Login>>,
+    cancelled: watch::Sender<bool>,
+}
+
+#[uniffi::export]
+impl RockskySignIn {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { login: tokio::sync::Mutex::new(None), cancelled: watch::Sender::new(false) })
+    }
+
+    /// Start listening for the session key, and return the page where the user approves
+    /// Rocksky. `handle` is their Bluesky handle, such as `name.bsky.social`.
+    pub async fn start(self: Arc<Self>, handle: String) -> Result<String, CoreError> {
+        let mut cancelled = self.cancelled.subscribe();
+        on_runtime(async move {
+            let login = tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|cancelled| *cancelled) => return Err(CoreError::Cancelled),
+                login = sc::rocksky::Login::start(&handle) => login?,
+            };
+            let url = login.authorize_url.clone();
+            *self.login.lock().await = Some(login);
+            Ok(url)
+        })
+        .await
+    }
+
+    /// The session key, once the user has approved in the browser. Throws `Cancelled` once
+    /// [`cancel`](Self::cancel) is called.
+    pub async fn session_key(self: Arc<Self>) -> Result<String, CoreError> {
+        let mut cancelled = self.cancelled.subscribe();
+        on_runtime(async move {
+            let login = self.login.lock().await.take().ok_or_else(|| CoreError::Internal {
+                message: "Call start before session_key".into(),
+            })?;
+            tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|cancelled| *cancelled) => Err(CoreError::Cancelled),
+                // Dropping this future stops listening
+                key = login.session_key() => Ok(key?),
+            }
+        })
+        .await
+    }
+
+    /// Stop signing in, now or as soon as it starts.
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
+}
+
+/// The DID a Rocksky session key belongs to, or `None` when it isn't a Rocksky session key.
+#[uniffi::export]
+pub fn rocksky_session_key_did(session_key: String) -> Option<String> {
+    sc::rocksky::session_key_did(&session_key)
 }
 
 // === Playback ===

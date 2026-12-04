@@ -55,6 +55,10 @@ The app stores both tokens in your login keychain (service `com.github.orta.soun
 
 By default builds are ad-hoc signed. macOS sees each rebuild as a new app, so the keychain asks for access again every time. To stop that, sign with a certificate you already have. List them with `security find-identity -v -p codesigning`, and put the name or SHA-1 hash of one in `macos/.sign-identity` (git-ignored), or set `SIGN_IDENTITY`. An Apple Development certificate works. Choose "Always Allow" once after switching, and the keychain won't ask again after rebuilds.
 
+## Scrobbling to Rocksky
+
+Rocksky needs an API key and shared secret, which you create at [rocksky.app/apikeys](https://rocksky.app/apikeys), and a session key, which rocksky.app doesn't show. To get one, enter your Bluesky handle under Settings → Scrobbling and choose **Sign In…**. This works like `rocksky login`: the app listens on `localhost:6996`, opens Rocksky's sign-in page in your browser, and the page hands the session key back once you approve. If your browser won't let the page reach `localhost` (Safari may block it), sign in at rocksky.app instead. Then run `localStorage.token` in its developer console and paste the result into the Session Key field.
+
 ## Claude Recommendations
 
 The Claude page (⌘5) asks [Claude Code](https://claude.com/claude-code) for recommendations by running `claude -p` with your own Claude sign-in, so Claude Code needs to be installed and signed in. Then each recommendation is found on SoundCloud so you can play it.

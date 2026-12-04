@@ -51,8 +51,11 @@ private struct ScrobblingSettingsForm: View {
             Section {
                 LabeledContent("Rocksky") {
                     if settings.isConnected {
-                        Label("Connected", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
+                        Label(
+                            settings.handle.isEmpty ? "Connected" : "Connected as @\(settings.handle)",
+                            systemImage: "checkmark.circle.fill"
+                        )
+                        .foregroundStyle(.green)
                     } else {
                         Text("Not connected")
                             .foregroundStyle(.secondary)
@@ -65,11 +68,34 @@ private struct ScrobblingSettingsForm: View {
             Section {
                 SecureField("API Key", text: $settings.apiKey)
                 SecureField("Shared Secret", text: $settings.sharedSecret)
-                SecureField("Session Key", text: $settings.sessionKey)
             } header: {
-                Text("Credentials")
+                Text("API Key")
             } footer: {
-                Text("The API key and shared secret are at rocksky.app/settings → Developer. For the session key, run `rocksky login` in a terminal, or look under rocksky.app/settings → Sessions.")
+                Text("Create these at [rocksky.app/apikeys](https://rocksky.app/apikeys) with New API Key.")
+            }
+
+            Section {
+                TextField("Bluesky Handle", text: $settings.handle, prompt: Text("name.bsky.social"))
+                    .disabled(settings.isSigningIn)
+                    .onSubmit { if !settings.isSigningIn { settings.getSessionKey() } }
+                LabeledContent("Session Key") {
+                    HStack {
+                        if settings.isSigningIn {
+                            ProgressView()
+                                .controlSize(.small)
+                            Button("Cancel", action: settings.cancelSignIn)
+                        } else {
+                            SecureField("Session Key", text: $settings.sessionKey)
+                                .labelsHidden()
+                            Button("Sign In…", action: settings.getSessionKey)
+                                .disabled(settings.handle.trimmed.isEmpty)
+                        }
+                    }
+                }
+            } header: {
+                Text("Account")
+            } footer: {
+                Text("Rocksky signs you in with your Bluesky account. Sign In opens your browser to approve the app, then fills in the session key. If the key doesn't arrive, your browser may have blocked the hand-off: copy `localStorage.token` from the developer console at rocksky.app into Session Key.")
             }
 
             Section {
@@ -84,6 +110,7 @@ private struct ScrobblingSettingsForm: View {
                     }
                     Button("Save", action: settings.save)
                         .keyboardShortcut(.defaultAction)
+                        .disabled(settings.isSigningIn)
                 }
             }
         }
