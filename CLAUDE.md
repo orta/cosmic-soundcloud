@@ -23,14 +23,14 @@ A Cargo workspace with two front-ends sharing one Rust core:
 
 - **`crates/soundcloud-core`** - UI-independent Rust shared by both apps:
   - `api/` - SoundCloud api-v2 client (`SoundCloudClient`) and response types:
-    - `get_stream_url()` is the COSMIC app's path.
+    - `get_stream_url()` is the preloading path.
     - `get_history()` and `get_feed()` read wrapper entries leniently: `/me/play-history/tracks` wraps tracks as `{played_at, track}`, and `/stream` as `{type, track, user}`. They skip entries that are null, not tracks, or unreadable, rather than failing the page.
     - `get_stream(track, fairplay)` returns `Stream::{Clear, FairPlay, UnsupportedDrm}`. The FairPlay variant carries the `licenseAuthToken`, and `FAIRPLAY_LICENSE_URL` documents the licence exchange.
     - `session.rs` keeps the sign-in alive. soundcloud.com's `oauth_token` is a JWT that expires a day after it's issued. Every request checks its `exp` and renews it 5 minutes early with the `oauth_refresh_token` cookie at `TOKEN_URL`. `SoundCloudClient::with_refresh_token` takes a `SessionListener`, which both apps implement as `SessionStore` (in Swift and in `src/keyring.rs`). It hears each renewed pair, which the apps save because refresh tokens are single-use. It also hears, once, that the sign-in was rejected, which the apps show as an expired sign-in. A rejection is a failed renewal of an expired token or a 401 from api-v2, but not from the public API's stream lookup.
   - `audio/` - `AudioPlayer` thread (rodio output, HLS segment download, disk cache for preloading, DRM detection)
   - `playback.rs` - `Queue` (next/previous/repeat rules, shuffle, edits) and `PlaybackController`, which drives an `AudioBackend` from a queue (stream resolution, auto-advance, seeking, preload at 25%, Rocksky scrobble) and emits `PlayerEvent`s:
     - The backend is the rodio engine (`AudioBackend::builtin()`), or a platform player speaking the same `AudioCommand`/`AudioEvent` protocol. The macOS app uses AVPlayer, which can also play FairPlay.
-    - Used by the macOS app. The COSMIC app still runs its own queue logic in `app.rs`.
+    - Both apps use it. They keep a copy of the queue from `QueueChanged` (a new queue: reset the position) and `QueueUpdated` (an edit to the same queue: keep it).
     - Queue entries have their own keys, so a track can be queued twice. Shuffle remembers the order it replaced, and turning it off restores that order.
     - Autoplay: when the last track starts, it fetches `/tracks/{id}/related` and adds up to 10 that aren't queued yet. If the queue ends before they arrive, it waits for them.
   - `albums.rs` - album de-duplication for artist pages
@@ -50,8 +50,9 @@ A Cargo workspace with two front-ends sharing one Rust core:
   - `Message` enum for all application events
   - `view()` renders UI based on current nav page
   - `update()` handles message dispatch
-  - `subscription()` manages async background tasks (config watching, timers)
-- **`src/config.rs`** - Persistent configuration using `cosmic_config` with versioned schema
+  - `subscription()` manages async background tasks (config watching, the `PlaybackController`'s events, MPRIS, key presses)
+- **`src/config.rs`** - Persistent configuration using `cosmic_config` with versioned schema. Rocksky credentials live in the keyring (`src/keyring.rs`); the old config fields only exist so they can be moved there.
+- **`src/mpris.rs`** - MPRIS media controls (`mpris-server`). Its D-Bus objects aren't `Send`, so it runs on its own thread with a current-thread runtime. The app sends it `Update`s and gets the desktop's `Command`s back through a subscription. While it runs, the app stops handling media keys itself, because the desktop sends them over MPRIS and handling both would act twice.
 - **`src/i18n.rs`** - Localization setup using Fluent; exports `fl!()` macro for translations
 
 ### Key Patterns

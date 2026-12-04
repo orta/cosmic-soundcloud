@@ -35,6 +35,9 @@ parking_lot = "0.12"
 # Secure credential storage
 keyring = "3"
 
+# Media keys and the desktop's media controls
+mpris-server = "0.10"
+
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"
 # See https://github.com/pop-os/libcosmic/blob/master/Cargo.toml for available features.

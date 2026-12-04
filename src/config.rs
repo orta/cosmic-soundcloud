@@ -28,14 +28,17 @@ pub struct Config {
     pub shuffle: bool,
     /// Repeat mode
     pub repeat_mode: RepeatMode,
+    /// When the queue runs out, keep playing tracks SoundCloud suggests
+    pub autoplay: bool,
     /// Recently viewed artists (max 10)
     pub recent_artists: Vec<RecentArtist>,
-    /// Rocksky API key
+    /// DEPRECATED: Rocksky credentials are now stored in the system keyring. These three
+    /// fields are kept so older configs can be moved there, then cleared.
     pub rocksky_api_key: Option<String>,
-    /// Rocksky shared secret (used for signature generation)
     pub rocksky_shared_secret: Option<String>,
-    /// Rocksky session key (sk)
     pub rocksky_session_key: Option<String>,
+    /// The Bluesky handle last used to sign in to Rocksky
+    pub rocksky_handle: String,
 }
 
 impl Default for Config {
@@ -45,10 +48,12 @@ impl Default for Config {
             volume: 0.8,
             shuffle: false,
             repeat_mode: RepeatMode::None,
+            autoplay: true,
             recent_artists: Vec::new(),
             rocksky_api_key: None,
             rocksky_shared_secret: None,
             rocksky_session_key: None,
+            rocksky_handle: String::new(),
         }
     }
 }

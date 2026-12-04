@@ -10,6 +10,7 @@ A native SoundCloud client for the COSMIC desktop environment, with a SwiftUI si
 - Keep playing similar tracks, which SoundCloud suggests, when the queue runs out
 - View artist pages with their albums and tracks
 - Quick access to recently visited artists in the sidebar
+- Media keys and the desktop's media controls, through MPRIS on Linux
 - Scrobble to [Rocksky](https://rocksky.app), signing in with your Bluesky account
 
 ![Library Overview](images/library.png)

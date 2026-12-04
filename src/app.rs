@@ -4,6 +4,7 @@ use crate::audio::{open_in_browser, system_volume};
 use crate::config::{Config, RecentArtist};
 use crate::fl;
 use crate::keyring;
+use crate::mpris;
 use cosmic::app::context_drawer;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::alignment::{Horizontal, Vertical};
@@ -13,8 +14,10 @@ use cosmic::iced::{Alignment, Length, Subscription};
 use cosmic::widget::{self, about::About, icon, image, menu, nav_bar, segmented_button};
 use cosmic::{iced_futures, prelude::*, Element};
 use soundcloud_core::albums::{dedup_albums, extract_year};
-use soundcloud_core::api::{Album, Playlist, SoundCloudClient, Track, User};
-use soundcloud_core::audio::{AudioCommand, AudioEvent, AudioPlayer};
+use soundcloud_core::api::{Album, FeedItem, Playlist, SoundCloudClient, Track, User};
+use soundcloud_core::playback::{
+    AudioBackend, PlaybackController, PlaybackStatus, PlayerEvent, RepeatMode, RockskyCredentials,
+};
 use soundcloud_core::rocksky;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
@@ -35,6 +38,13 @@ fn format_number(n: u32) -> String {
     result
 }
 
+/// Format seconds as M:SS
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn format_time(seconds: f32) -> String {
+    let total = seconds.max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
 /// Authentication state
 #[derive(Debug, Clone, Default)]
 pub enum AuthState {
@@ -48,21 +58,12 @@ pub enum AuthState {
     Failed(String),
 }
 
-/// Playback state
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PlaybackStatus {
-    #[default]
-    Stopped,
-    Playing,
-    Paused,
-    Buffering,
-}
-
 /// Library tab selection
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LibraryTab {
     #[default]
     Overview,
+    Feed,
     Likes,
     Playlists,
     Albums,
@@ -75,6 +76,7 @@ impl LibraryTab {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Feed => "Feed",
             Self::Likes => "Likes",
             Self::Playlists => "Playlists",
             Self::Albums => "Albums",
@@ -87,6 +89,7 @@ impl LibraryTab {
     pub fn all() -> &'static [LibraryTab] {
         &[
             Self::Overview,
+            Self::Feed,
             Self::Likes,
             Self::Playlists,
             Self::Albums,
@@ -119,6 +122,29 @@ impl ArtistTab {
 }
 
 /// Filter for album types on the artist page
+/// What the search page searches for
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchScope {
+    #[default]
+    Tracks,
+    Albums,
+    Artists,
+}
+
+impl SearchScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tracks => "Tracks",
+            Self::Albums => "Albums",
+            Self::Artists => "Artists",
+        }
+    }
+
+    pub fn all() -> &'static [SearchScope] {
+        &[Self::Tracks, Self::Albums, Self::Artists]
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AlbumTypeFilter {
     #[default]
@@ -164,6 +190,13 @@ pub struct PaginatedData<T> {
     pub items: Vec<T>,
     pub next_href: Option<String>,
     pub loading: bool,
+}
+
+impl<T> PaginatedData<T> {
+    /// Empty, with the first page on its way
+    fn loading() -> Self {
+        Self { loading: true, ..Self::default() }
+    }
 }
 
 impl<T> Default for PaginatedData<T> {
@@ -212,20 +245,28 @@ pub struct AppModel {
     likes: PaginatedData<Track>,
     liked_track_ids: HashSet<u64>,
     history: PaginatedData<Track>,
+    /// Tracks the people the user follows posted or reposted
+    feed: PaginatedData<FeedItem>,
+    following: PaginatedData<User>,
 
-    // === Audio Player State ===
-    audio_cmd_tx: Option<mpsc::Sender<AudioCommand>>,
+    // === Playback ===
+    /// Plays the queue. A subscription starts it, so it's `None` for a moment at launch.
+    player: Option<PlaybackController>,
+    /// The play queue and the current track's place in it, as the player reports them
+    queue: Vec<Track>,
+    queue_index: Option<usize>,
     playback_status: PlaybackStatus,
-    current_track: Option<Track>,
-    current_playlist: Vec<Track>,
-    playlist_index: usize,
+    /// Why the current track isn't playing, until another starts
+    playback_error: Option<String>,
     volume: f32,
     /// Current playback position in seconds
     playback_position: f32,
-    /// Whether preloading has been triggered for the current track
-    preload_triggered: bool,
-    /// Track ID that has been preloaded into the disk cache
-    preloaded_track_id: Option<u64>,
+    /// Where the progress slider is being dragged to, until it's let go
+    seek_position: Option<f32>,
+    /// The track whose "more" menu is open
+    track_menu: Option<u64>,
+    /// Tells the desktop's media controls what's playing, once they've started
+    mpris: Option<mpris::Handle>,
 
     // === Artwork Cache ===
     artwork_cache: HashMap<String, image::Handle>,
@@ -242,19 +283,27 @@ pub struct AppModel {
 
     // === Search Page State ===
     search_query: String,
-    search_results: PaginatedData<User>,
+    /// The query the results are for
+    search_submitted: String,
+    search_scope_model: segmented_button::SingleSelectModel,
+    search_tracks: PaginatedData<Track>,
+    search_albums: PaginatedData<Album>,
+    search_artists: PaginatedData<User>,
 
     // === Recommendations Page State ===
     recommendations: Vec<Playlist>,
     recommendations_loading: bool,
 
     // === Rocksky Scrobbling ===
-    /// Stored credentials: (api_key, shared_secret, session_key)
-    rocksky_credentials: Option<(String, String, String)>,
+    /// Saved credentials, kept in the keyring
+    rocksky_credentials: Option<RockskyCredentials>,
     rocksky_api_key_input: String,
     rocksky_shared_secret_input: String,
     rocksky_session_key_input: String,
-    rocksky_http_client: reqwest::Client,
+    rocksky_handle_input: String,
+    /// Set while waiting for the user to approve the sign-in in their browser. Dropping it
+    /// stops waiting.
+    rocksky_sign_in: Option<cosmic::iced::task::Handle>,
     /// Feedback message shown after a save attempt
     rocksky_save_message: Option<String>,
 }
@@ -290,22 +339,45 @@ pub enum Message {
     LoadHistory,
     HistoryLoaded(Result<(Vec<Track>, Option<String>), String>),
 
+    // Feed and Following
+    LoadFeed,
+    LoadMoreFeed,
+    FeedLoaded(Result<(Vec<FeedItem>, Option<String>), String>),
+    LoadFollowing,
+    LoadMoreFollowing,
+    FollowingLoaded(Result<(Vec<User>, Option<String>), String>),
+
     // Track Actions
     PlayTrack(Track),
     PlayTrackInPlaylist(Track, Vec<Track>, usize),
 
-    // Audio Player
-    AudioReady(mpsc::Sender<AudioCommand>),
-    AudioEvent(AudioEvent),
-    StreamUrlLoaded(Result<String, String>),
+    // Player
+    PlayerReady(PlaybackController),
+    Player(PlayerEvent),
     TogglePlayPause,
     NextTrack,
     PreviousTrack,
     SetVolume(f32),
+    /// The progress slider is being dragged to this many seconds
+    SeekTo(f32),
+    /// The progress slider was let go
+    SeekReleased,
+    ToggleShuffle,
+    CycleRepeat,
+    ToggleAutoplay,
 
-    // Preloading
-    PreloadNextTrack,
-    PreloadStreamUrlLoaded(u64, Result<String, String>),
+    // Queue
+    PlayQueueItem(usize),
+    PlayNext(Vec<Track>),
+    AddToQueue(Vec<Track>),
+    RemoveFromQueue(usize),
+    /// Open or close a track's "more" menu
+    ToggleTrackMenu(u64),
+    CloseTrackMenu,
+
+    // Desktop media controls
+    MprisReady(mpris::Handle),
+    Mpris(mpris::Command),
 
     // Artwork
     LoadArtwork(String),
@@ -328,7 +400,11 @@ pub enum Message {
     // Search
     SearchQueryInput(String),
     SubmitSearch,
-    SearchResultsLoaded(Result<(Vec<User>, Option<String>), String>),
+    SwitchSearchScope(segmented_button::Entity),
+    /// Results for a query, which are dropped if another search has started since
+    SearchTracksLoaded(String, Result<(Vec<Track>, Option<String>), String>),
+    SearchAlbumsLoaded(String, Result<(Vec<Album>, Option<String>), String>),
+    SearchArtistsLoaded(String, Result<(Vec<User>, Option<String>), String>),
     LoadMoreSearchResults,
     NavigateToSearch,
 
@@ -342,9 +418,14 @@ pub enum Message {
     RockskyApiKeyInput(String),
     RockskySharedSecretInput(String),
     RockskySessionKeyInput(String),
+    RockskyHandleInput(String),
+    /// Sign in with a Bluesky handle in the browser to get a session key
+    RockskySignIn,
+    CancelRockskySignIn,
+    /// The handle (tidied) and session key, once the user approved in the browser
+    RockskySignedIn(Result<(String, String), String>),
     SaveRockskyCredentials,
     ClearRockskyCredentials,
-    RockskyScrobbleResult(Result<(), String>),
 }
 
 /// Create a COSMIC application from the app model
@@ -390,7 +471,7 @@ impl cosmic::Application for AppModel {
             .license(env!("CARGO_PKG_LICENSE"));
 
         // Load configuration
-        let config: Config = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
+        let mut config: Config = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
             .map(|context| match Config::get_entry(&context) {
                 Ok(config) => config,
                 Err((_errors, config)) => config,
@@ -444,15 +525,12 @@ impl cosmic::Application for AppModel {
             }
         };
 
-        // Extract Rocksky values before config is moved into AppModel
-        let rocksky_credentials = match (&config.rocksky_api_key, &config.rocksky_shared_secret, &config.rocksky_session_key) {
-            (Some(k), Some(s), Some(sk)) if !k.is_empty() && !s.is_empty() && !sk.is_empty() =>
-                Some((k.clone(), s.clone(), sk.clone())),
-            _ => None,
-        };
-        let rocksky_api_key_input = config.rocksky_api_key.clone().unwrap_or_default();
-        let rocksky_shared_secret_input = config.rocksky_shared_secret.clone().unwrap_or_default();
-        let rocksky_session_key_input = config.rocksky_session_key.clone().unwrap_or_default();
+        let rocksky_credentials = load_rocksky_credentials(&mut config);
+        let (rocksky_api_key_input, rocksky_shared_secret_input, rocksky_session_key_input) = rocksky_credentials
+            .clone()
+            .map(|c| (c.api_key, c.shared_secret, c.session_key))
+            .unwrap_or_default();
+        let rocksky_handle_input = config.rocksky_handle.clone();
 
         let mut app = AppModel {
             core,
@@ -473,15 +551,18 @@ impl cosmic::Application for AppModel {
             likes: PaginatedData::default(),
             liked_track_ids: HashSet::new(),
             history: PaginatedData::default(),
-            audio_cmd_tx: None,
+            feed: PaginatedData::default(),
+            following: PaginatedData::default(),
+            player: None,
+            queue: Vec::new(),
+            queue_index: None,
             playback_status: PlaybackStatus::Stopped,
-            current_track: None,
-            current_playlist: Vec::new(),
-            playlist_index: 0,
+            playback_error: None,
             volume,
             playback_position: 0.0,
-            preload_triggered: false,
-            preloaded_track_id: None,
+            seek_position: None,
+            track_menu: None,
+            mpris: None,
             artwork_cache: HashMap::new(),
             artwork_loading: HashSet::new(),
             // Artist page state
@@ -501,16 +582,28 @@ impl cosmic::Application for AppModel {
             artist_album_filter: AlbumTypeFilter::default(),
             // Search page state
             search_query: String::new(),
-            search_results: PaginatedData::default(),
+            search_submitted: String::new(),
+            search_scope_model: {
+                let mut model = segmented_button::SingleSelectModel::default();
+                for scope in SearchScope::all() {
+                    model.insert().text(scope.label()).data(*scope);
+                }
+                model.activate_position(0);
+                model
+            },
+            search_tracks: PaginatedData::default(),
+            search_albums: PaginatedData::default(),
+            search_artists: PaginatedData::default(),
             // Recommendations page state
             recommendations: Vec::new(),
             recommendations_loading: false,
-            // Rocksky scrobbling — loaded from persistent config
+            // Rocksky scrobbling, loaded from the keyring
             rocksky_credentials,
             rocksky_api_key_input,
             rocksky_shared_secret_input,
             rocksky_session_key_input,
-            rocksky_http_client: reqwest::Client::new(),
+            rocksky_handle_input,
+            rocksky_sign_in: None,
             rocksky_save_message: None,
         };
 
@@ -618,36 +711,61 @@ impl cosmic::Application for AppModel {
                 .map(|update| Message::UpdateConfig(update.config)),
         ];
 
-        // Audio player subscription - MUST be returned every time or iced will cancel it
-        // The subscription identity is tracked internally by iced, so it only spawns once
+        // The player - MUST be returned every time or iced will cancel it.
+        // The subscription identity is tracked internally by iced, so it only spawns once.
         subscriptions.push(Subscription::run(|| {
-            iced_futures::stream::channel(32, |mut emitter| async move {
-                let (cmd_tx, mut evt_rx) = AudioPlayer::spawn();
+            iced_futures::stream::channel(64, |mut emitter| async move {
+                let (events, mut received) = mpsc::unbounded_channel();
+                // libcosmic runs this on Tokio, which the player needs
+                let player = PlaybackController::spawn(
+                    &tokio::runtime::Handle::current(),
+                    AudioBackend::builtin(),
+                    move |event| {
+                        let _ = events.send(event);
+                    },
+                );
+                let _ = emitter.send(Message::PlayerReady(player)).await;
 
-                // Send the command channel back to the app
-                let _ = emitter.send(Message::AudioReady(cmd_tx)).await;
-
-                // Forward audio events forever
-                while let Some(event) = evt_rx.recv().await {
-                    let _ = emitter.send(Message::AudioEvent(event)).await;
+                // Forward the player's events for as long as the app runs
+                while let Some(event) = received.recv().await {
+                    let _ = emitter.send(Message::Player(event)).await;
                 }
             })
         }));
 
-        // Keyboard shortcuts for media controls
-        subscriptions.push(keyboard::on_key_press(|key, _modifiers| {
-            match key.as_ref() {
-                // Media keys
-                keyboard::Key::Named(Named::MediaPlayPause) => Some(Message::TogglePlayPause),
-                keyboard::Key::Named(Named::MediaPlay) => Some(Message::TogglePlayPause),
-                keyboard::Key::Named(Named::MediaPause) => Some(Message::TogglePlayPause),
-                keyboard::Key::Named(Named::MediaTrackNext) => Some(Message::NextTrack),
-                keyboard::Key::Named(Named::MediaTrackPrevious) => Some(Message::PreviousTrack),
+        // The desktop's media controls. Like the player, it must be returned every time.
+        subscriptions.push(Subscription::run(|| {
+            iced_futures::stream::channel(16, |mut emitter| async move {
+                // Without it, the app handles the media keys while it has focus
+                let Some((handle, mut commands)) = mpris::start(<AppModel as cosmic::Application>::APP_ID).await
+                else {
+                    return;
+                };
+                let _ = emitter.send(Message::MprisReady(handle)).await;
+                while let Some(command) = commands.recv().await {
+                    let _ = emitter.send(Message::Mpris(command)).await;
+                }
+            })
+        }));
+
+        // Keyboard shortcuts. Once MPRIS is running the desktop sends it the media keys, so
+        // handling them here too would act on each press twice.
+        subscriptions.push(if self.mpris.is_some() {
+            keyboard::on_key_press(|key, _modifiers| match key.as_ref() {
                 // Space bar for play/pause (note: may conflict with text inputs)
                 keyboard::Key::Named(Named::Space) => Some(Message::TogglePlayPause),
                 _ => None,
-            }
-        }));
+            })
+        } else {
+            keyboard::on_key_press(|key, _modifiers| match key.as_ref() {
+                keyboard::Key::Named(Named::MediaPlayPause | Named::MediaPlay | Named::MediaPause | Named::Space) => {
+                    Some(Message::TogglePlayPause)
+                }
+                keyboard::Key::Named(Named::MediaTrackNext) => Some(Message::NextTrack),
+                keyboard::Key::Named(Named::MediaTrackPrevious) => Some(Message::PreviousTrack),
+                _ => None,
+            })
+        });
 
         Subscription::batch(subscriptions)
     }
@@ -737,18 +855,14 @@ impl cosmic::Application for AppModel {
                 self.session_store.invalidate();
                 self.likes = PaginatedData::default();
                 self.history = PaginatedData::default();
+                self.feed = PaginatedData::default();
+                self.following = PaginatedData::default();
 
-                // Stop playback
-                if let Some(tx) = &self.audio_cmd_tx {
-                    let _ = tx.blocking_send(AudioCommand::Stop);
+                // Stop playback, clear the queue and the preloaded audio
+                if let Some(player) = &self.player {
+                    player.reset();
+                    player.set_client(None);
                 }
-                self.playback_status = PlaybackStatus::Stopped;
-                self.current_track = None;
-                self.preload_triggered = false;
-                self.preloaded_track_id = None;
-
-                // Clear preloaded audio cache
-                soundcloud_core::audio::cache::clear_cache();
 
                 // Delete token from keyring (if available)
                 let _ = keyring::delete_token();
@@ -780,6 +894,9 @@ impl cosmic::Application for AppModel {
                         }
                         self.current_user = Some(user);
                         self.auth_state = AuthState::Authenticated;
+                        if let Some(player) = &self.player {
+                            player.set_client(self.api_client.clone());
+                        }
                         // Save the tokens once they've worked. A renewal while checking
                         // may have replaced the ones signed in with.
                         if let Some(client) = &self.api_client {
@@ -821,6 +938,12 @@ impl cosmic::Application for AppModel {
                             if self.history.items.is_empty() && !self.history.loading =>
                         {
                             return cosmic::task::message(cosmic::Action::App(Message::LoadHistory));
+                        }
+                        LibraryTab::Feed if self.feed.items.is_empty() && !self.feed.loading => {
+                            return cosmic::task::message(cosmic::Action::App(Message::LoadFeed));
+                        }
+                        LibraryTab::Following if self.following.items.is_empty() && !self.following.loading => {
+                            return cosmic::task::message(cosmic::Action::App(Message::LoadFollowing));
                         }
                         _ => {}
                     }
@@ -980,6 +1103,75 @@ impl cosmic::Application for AppModel {
                 }
             }
 
+            // === Feed and Following ===
+            Message::LoadFeed | Message::LoadMoreFeed => {
+                let next = if matches!(message, Message::LoadMoreFeed) {
+                    let Some(next) = self.feed.next_href.clone() else {
+                        return Task::none();
+                    };
+                    Some(next)
+                } else {
+                    // Starting again, to see what's new
+                    self.feed = PaginatedData::default();
+                    None
+                };
+                if let Some(client) = self.api_client.clone() {
+                    self.feed.loading = true;
+                    return cosmic::task::future(async move {
+                        Message::FeedLoaded(client.get_feed(next.as_deref()).await.map_err(|e| e.to_string()))
+                    })
+                    .map(cosmic::Action::App);
+                }
+            }
+
+            Message::FeedLoaded(result) => {
+                self.feed.loading = false;
+                match result {
+                    Ok((items, next_href)) => {
+                        let artwork = items.iter().filter_map(|item| item.track.artwork_url.clone()).collect();
+                        self.feed.items.extend(items);
+                        self.feed.next_href = next_href;
+                        return self.load_artwork(artwork);
+                    }
+                    Err(err) => eprintln!("Failed to load the feed: {err}"),
+                }
+            }
+
+            Message::LoadFollowing | Message::LoadMoreFollowing => {
+                let next = if matches!(message, Message::LoadMoreFollowing) {
+                    let Some(next) = self.following.next_href.clone() else {
+                        return Task::none();
+                    };
+                    Some(next)
+                } else {
+                    self.following = PaginatedData::default();
+                    None
+                };
+                if let (Some(client), Some(user)) = (self.api_client.clone(), &self.current_user) {
+                    self.following.loading = true;
+                    let user_id = user.id;
+                    return cosmic::task::future(async move {
+                        Message::FollowingLoaded(
+                            client.get_followings(user_id, next.as_deref()).await.map_err(|e| e.to_string()),
+                        )
+                    })
+                    .map(cosmic::Action::App);
+                }
+            }
+
+            Message::FollowingLoaded(result) => {
+                self.following.loading = false;
+                match result {
+                    Ok((users, next_href)) => {
+                        let avatars = users.iter().filter_map(|user| user.avatar_url.clone()).collect();
+                        self.following.items.extend(users);
+                        self.following.next_href = next_href;
+                        return self.load_artwork(avatars);
+                    }
+                    Err(err) => eprintln!("Failed to load who you follow: {err}"),
+                }
+            }
+
             // === Track Actions ===
             Message::PlayTrack(track) => {
                 // Set playlist from current view
@@ -995,212 +1187,85 @@ impl cosmic::Application for AppModel {
                 )));
             }
 
-            Message::PlayTrackInPlaylist(track, playlist, index) => {
-                self.current_track = Some(track.clone());
-                self.current_playlist = playlist;
-                self.playlist_index = index;
-                self.playback_status = PlaybackStatus::Buffering;
-                self.playback_position = 0.0;
-                // Reset preload state for the new track
-                self.preload_triggered = false;
-
-                // Load artwork if not cached
-                let mut tasks = Vec::new();
-
-                // Scrobble to Rocksky if configured
-                if let Some((api_key, shared_secret, session_key)) = &self.rocksky_credentials {
-                    let http_client = self.rocksky_http_client.clone();
-                    let api_key = api_key.clone();
-                    let shared_secret = shared_secret.clone();
-                    let session_key = session_key.clone();
-                    let artist = track.user.username.clone();
-                    let track_title = track.title.clone();
-                    let timestamp = rocksky::current_timestamp();
-                    tasks.push(
-                        cosmic::task::future(async move {
-                            let result = rocksky::scrobble(
-                                &http_client,
-                                &api_key,
-                                &shared_secret,
-                                &session_key,
-                                &artist,
-                                &track_title,
-                                timestamp,
-                            )
-                            .await;
-                            Message::RockskyScrobbleResult(result)
-                        })
-                        .map(cosmic::Action::App),
-                    );
-                }
-                if let Some(artwork_url) = &track.artwork_url
-                    && !self.artwork_cache.contains_key(artwork_url)
-                    && !self.artwork_loading.contains(artwork_url)
-                {
-                    tasks.push(cosmic::task::message(cosmic::Action::App(Message::LoadArtwork(artwork_url.clone()))));
-                }
-
-                // Fetch stream URL and play
-                if let Some(client) = &self.api_client {
-                    let client = client.clone();
-                    tasks.push(cosmic::task::future(async move {
-                        match client.get_stream_url(&track).await {
-                            Ok(url) => Message::StreamUrlLoaded(Ok(url)),
-                            Err(e) => Message::StreamUrlLoaded(Err(e.to_string())),
-                        }
-                    })
-                    .map(cosmic::Action::App));
-                    return cosmic::task::batch(tasks);
+            Message::PlayTrackInPlaylist(_track, playlist, index) => {
+                if let Some(player) = &self.player {
+                    player.play_queue(playlist, index);
                 }
             }
 
-            Message::StreamUrlLoaded(result) => match result {
-                Ok(url) => {
-                    if let Some(tx) = &self.audio_cmd_tx {
-                        let track_id = self.current_track.as_ref().map(|t| t.id);
-                        let permalink_url = self
-                            .current_track
-                            .as_ref()
-                            .and_then(|t| t.permalink_url.clone());
-                        // Play at full volume - system volume controls actual output
-                        let _ = tx.blocking_send(AudioCommand::SetVolume(1.0));
-                        let _ = tx.blocking_send(AudioCommand::Play {
-                            track_id,
-                            stream_url: url,
-                            permalink_url,
-                            license_token: None,
-                        });
-                    }
-                }
-                Err(err) => {
-                    eprintln!("Failed to get stream URL: {err}");
-                    self.playback_status = PlaybackStatus::Stopped;
-                }
-            },
-
-            // === Audio Player ===
-            Message::AudioReady(tx) => {
-                // Play at full volume - system volume controls actual output
-                let _ = tx.blocking_send(AudioCommand::SetVolume(1.0));
-                self.audio_cmd_tx = Some(tx);
+            // === Player ===
+            Message::PlayerReady(player) => {
+                player.set_client(self.api_client.clone());
+                player.set_scrobbler(self.rocksky_credentials.clone());
+                player.set_repeat_mode(self.config.repeat_mode);
+                player.set_shuffle(self.config.shuffle);
+                player.set_autoplay(self.config.autoplay);
+                // The player stays at full volume: the volume slider sets the system volume
+                self.player = Some(player);
             }
 
-            Message::AudioEvent(event) => match event {
-                AudioEvent::Playing => {
-                    self.playback_status = PlaybackStatus::Playing;
-                }
-                AudioEvent::Paused => {
-                    self.playback_status = PlaybackStatus::Paused;
-                }
-                AudioEvent::Stopped => {
-                    self.playback_status = PlaybackStatus::Stopped;
+            Message::Player(event) => match event {
+                PlayerEvent::QueueChanged { tracks, index } => {
+                    self.queue = tracks;
+                    self.queue_index = index;
                     self.playback_position = 0.0;
+                    self.playback_error = None;
+                    self.update_mpris_track();
+                    return self.load_current_artwork();
                 }
-                AudioEvent::Buffering(buffering) => {
-                    if buffering {
-                        self.playback_status = PlaybackStatus::Buffering;
-                    }
+                PlayerEvent::QueueUpdated { tracks, index } => {
+                    self.queue = tracks;
+                    self.queue_index = index;
+                    self.update_mpris_can_go();
+                    let artwork = self.queue.iter().filter_map(|t| t.artwork_url.clone()).collect();
+                    return self.load_artwork(artwork);
                 }
-                AudioEvent::Finished => {
-                    // Auto-play next track
-                    eprintln!("[auto-advance] AudioEvent::Finished received, dispatching NextTrack");
-                    return cosmic::task::message(cosmic::Action::App(Message::NextTrack));
+                PlayerEvent::IndexChanged(index) => {
+                    self.queue_index = Some(index);
+                    self.playback_position = 0.0;
+                    self.playback_error = None;
+                    self.update_mpris_track();
+                    return self.load_current_artwork();
                 }
-                AudioEvent::Error(err) => {
-                    eprintln!("Audio error: {err}");
-                    self.playback_status = PlaybackStatus::Stopped;
+                PlayerEvent::Status(status) => {
+                    self.playback_status = status;
+                    self.send_mpris(mpris::Update::Status(status));
                 }
-                AudioEvent::DrmProtected { drm_type, track_url } => {
-                    eprintln!("DRM-protected content ({drm_type}) - opening in browser");
-                    self.playback_status = PlaybackStatus::Stopped;
+                PlayerEvent::Position(seconds) => {
+                    // Playback moves on a second or so between reports; more is a seek
+                    let seeked = (seconds - self.playback_position).abs() > 2.0;
+                    self.playback_position = seconds;
+                    self.send_mpris(mpris::Update::Position { seconds, seeked });
+                }
+                PlayerEvent::DrmProtected { track_url } => {
+                    self.playback_error = Some("This track's DRM only works in a browser, so it was opened there.".into());
                     if !track_url.is_empty()
                         && let Err(e) = open_in_browser(&track_url)
                     {
                         eprintln!("Failed to open browser: {e}");
                     }
                 }
-                AudioEvent::Ready => {}
-                AudioEvent::Position(pos) => {
-                    self.playback_position = pos;
-
-                    // Trigger preloading of the next track at ~25% through
-                    if !self.preload_triggered {
-                        if let Some(track) = &self.current_track {
-                            let duration_secs = track.duration as f32 / 1000.0;
-                            if duration_secs > 0.0 && (pos / duration_secs) >= 0.25 {
-                                self.preload_triggered = true;
-                                return cosmic::task::message(cosmic::Action::App(
-                                    Message::PreloadNextTrack,
-                                ));
-                            }
-                        }
-                    }
-                }
-                AudioEvent::PreloadComplete(track_id) => {
-                    eprintln!("[preload] Preload complete for track {track_id}");
-                    self.preloaded_track_id = Some(track_id);
+                PlayerEvent::Error(message) => {
+                    eprintln!("[playback] {message}");
+                    self.playback_error = Some(message);
                 }
             },
 
             Message::TogglePlayPause => {
-                if let Some(tx) = &self.audio_cmd_tx {
-                    match self.playback_status {
-                        PlaybackStatus::Playing => {
-                            let _ = tx.blocking_send(AudioCommand::Pause);
-                        }
-                        PlaybackStatus::Paused => {
-                            let _ = tx.blocking_send(AudioCommand::Resume);
-                        }
-                        PlaybackStatus::Stopped => {
-                            // Restart current track if there is one
-                            if let Some(track) = &self.current_track {
-                                return cosmic::task::message(cosmic::Action::App(
-                                    Message::PlayTrack(track.clone()),
-                                ));
-                            }
-                        }
-                        PlaybackStatus::Buffering => {}
-                    }
+                if let Some(player) = &self.player {
+                    player.toggle_play_pause();
                 }
             }
 
             Message::NextTrack => {
-                eprintln!("[auto-advance] NextTrack: playlist_len={}, playlist_index={}",
-                    self.current_playlist.len(), self.playlist_index);
-                if !self.current_playlist.is_empty() {
-                    let next_index = (self.playlist_index + 1) % self.current_playlist.len();
-                    eprintln!("[auto-advance] NextTrack: next_index={}, repeat_mode={:?}",
-                        next_index, self.config.repeat_mode);
-                    if next_index != 0 || self.config.repeat_mode == crate::config::RepeatMode::All
-                    {
-                        let track = self.current_playlist[next_index].clone();
-                        eprintln!("[auto-advance] NextTrack: playing '{}'", track.title);
-                        let playlist = self.current_playlist.clone();
-                        return cosmic::task::message(cosmic::Action::App(
-                            Message::PlayTrackInPlaylist(track, playlist, next_index),
-                        ));
-                    } else {
-                        // End of playlist
-                        eprintln!("[auto-advance] NextTrack: end of playlist, stopping");
-                        self.playback_status = PlaybackStatus::Stopped;
-                    }
-                } else {
-                    eprintln!("[auto-advance] NextTrack: playlist is empty!");
+                if let Some(player) = &self.player {
+                    player.next();
                 }
             }
 
             Message::PreviousTrack => {
-                if !self.current_playlist.is_empty() {
-                    let prev_index = if self.playlist_index == 0 {
-                        self.current_playlist.len() - 1
-                    } else {
-                        self.playlist_index - 1
-                    };
-                    let track = self.current_playlist[prev_index].clone();
-                    let playlist = self.current_playlist.clone();
-                    return cosmic::task::message(cosmic::Action::App(
-                        Message::PlayTrackInPlaylist(track, playlist, prev_index),
-                    ));
+                if let Some(player) = &self.player {
+                    player.previous();
                 }
             }
 
@@ -1210,56 +1275,109 @@ impl cosmic::Application for AppModel {
                 system_volume::set_volume(self.volume);
             }
 
-            // === Preloading ===
-            Message::PreloadNextTrack => {
-                if !self.current_playlist.is_empty() {
-                    let next_index = (self.playlist_index + 1) % self.current_playlist.len();
-                    // Only preload if there's actually a next track to play
-                    if next_index != 0
-                        || self.config.repeat_mode == crate::config::RepeatMode::All
-                    {
-                        let next_track = &self.current_playlist[next_index];
-                        let track_id = next_track.id;
+            Message::SeekTo(seconds) => self.seek_position = Some(seconds),
 
-                        // Skip if already preloaded
-                        if self.preloaded_track_id == Some(track_id) {
-                            eprintln!("[preload] Track {track_id} already preloaded, skipping");
-                        } else if let Some(client) = &self.api_client {
-                            eprintln!("[preload] Resolving stream URL for next track {track_id}");
-                            let client = client.clone();
-                            let track = next_track.clone();
-                            return cosmic::task::future(async move {
-                                match client.get_stream_url(&track).await {
-                                    Ok(url) => Message::PreloadStreamUrlLoaded(
-                                        track_id,
-                                        Ok(url),
-                                    ),
-                                    Err(e) => Message::PreloadStreamUrlLoaded(
-                                        track_id,
-                                        Err(e.to_string()),
-                                    ),
-                                }
-                            })
-                            .map(cosmic::Action::App);
-                        }
-                    }
+            Message::SeekReleased => {
+                if let Some(seconds) = self.seek_position.take()
+                    && let Some(player) = &self.player
+                {
+                    self.playback_position = seconds;
+                    player.seek(seconds);
                 }
             }
 
-            Message::PreloadStreamUrlLoaded(track_id, result) => match result {
-                Ok(stream_url) => {
-                    if let Some(tx) = &self.audio_cmd_tx {
-                        eprintln!("[preload] Sending preload command for track {track_id}");
-                        let _ = tx.blocking_send(AudioCommand::Preload {
-                            track_id,
-                            stream_url,
-                        });
+            Message::ToggleShuffle => self.set_shuffle(!self.config.shuffle),
+
+            Message::CycleRepeat => {
+                // Off → All → One → Off
+                self.set_repeat_mode(match self.config.repeat_mode {
+                    RepeatMode::None => RepeatMode::All,
+                    RepeatMode::All => RepeatMode::One,
+                    RepeatMode::One => RepeatMode::None,
+                });
+            }
+
+            Message::ToggleAutoplay => {
+                self.config.autoplay = !self.config.autoplay;
+                self.save_config();
+                if let Some(player) = &self.player {
+                    player.set_autoplay(self.config.autoplay);
+                }
+                self.update_mpris_can_go();
+            }
+
+            // === Queue ===
+            Message::PlayQueueItem(index) => {
+                if let Some(player) = &self.player {
+                    player.play_index(index);
+                }
+            }
+
+            Message::PlayNext(tracks) => {
+                self.track_menu = None;
+                if let Some(player) = &self.player {
+                    player.play_next(tracks);
+                }
+            }
+
+            Message::AddToQueue(tracks) => {
+                self.track_menu = None;
+                if let Some(player) = &self.player {
+                    player.add_to_queue(tracks);
+                }
+            }
+
+            Message::RemoveFromQueue(index) => {
+                if let Some(player) = &self.player {
+                    player.remove_from_queue(index);
+                }
+            }
+
+            Message::ToggleTrackMenu(track_id) => {
+                self.track_menu = if self.track_menu == Some(track_id) { None } else { Some(track_id) };
+            }
+
+            Message::CloseTrackMenu => self.track_menu = None,
+
+            // === Desktop media controls ===
+            Message::MprisReady(handle) => {
+                handle.send(mpris::Update::Shuffle(self.config.shuffle));
+                handle.send(mpris::Update::Repeat(self.config.repeat_mode));
+                handle.send(mpris::Update::Status(self.playback_status));
+                self.mpris = Some(handle);
+                self.update_mpris_track();
+            }
+
+            Message::Mpris(command) => {
+                let Some(player) = &self.player else {
+                    return Task::none();
+                };
+                match command {
+                    mpris::Command::PlayPause => player.toggle_play_pause(),
+                    mpris::Command::Play => player.play(),
+                    mpris::Command::Pause | mpris::Command::Stop => player.pause(),
+                    mpris::Command::Next => player.next(),
+                    mpris::Command::Previous => player.previous(),
+                    mpris::Command::SeekBy(offset) => {
+                        let duration = self.current_track().map_or(0.0, |t| t.duration as f32 / 1000.0);
+                        let target = self.playback_position + offset;
+                        // MPRIS says seeking past the end goes to the next track
+                        if target >= duration {
+                            player.next();
+                        } else {
+                            player.seek(target.max(0.0));
+                        }
                     }
+                    mpris::Command::SetPosition { track_id, seconds } => {
+                        // Ignored if the track has changed since the desktop asked
+                        if self.current_track().is_some_and(|t| t.id == track_id) {
+                            player.seek(seconds.max(0.0));
+                        }
+                    }
+                    mpris::Command::SetShuffle(on) => self.set_shuffle(on),
+                    mpris::Command::SetRepeat(mode) => self.set_repeat_mode(mode),
                 }
-                Err(err) => {
-                    eprintln!("[preload] Failed to get stream URL for track {track_id}: {err}");
-                }
-            },
+            }
 
             // === Artwork ===
             Message::LoadArtwork(url) => {
@@ -1533,73 +1651,101 @@ impl cosmic::Application for AppModel {
 
             Message::SubmitSearch => {
                 let query = self.search_query.trim().to_string();
-                if !query.is_empty() {
-                    self.search_results = PaginatedData::default();
-                    self.search_results.loading = true;
+                if !query.is_empty()
+                    && let Some(client) = self.api_client.clone()
+                {
+                    self.search_submitted.clone_from(&query);
+                    self.search_tracks = PaginatedData::loading();
+                    self.search_albums = PaginatedData::loading();
+                    self.search_artists = PaginatedData::loading();
+                    // All three at once, so switching tabs shows results straight away
+                    return cosmic::task::batch([
+                        search_tracks(client.clone(), query.clone(), None),
+                        search_albums(client.clone(), query.clone(), None),
+                        search_artists(client, query, None),
+                    ]);
+                }
+            }
 
-                    if let Some(client) = &self.api_client {
-                        let client = client.clone();
-                        return cosmic::task::future(async move {
-                            match client.search_users(&query, None).await {
-                                Ok((users, next)) => Message::SearchResultsLoaded(Ok((users, next))),
-                                Err(e) => Message::SearchResultsLoaded(Err(e.to_string())),
-                            }
-                        })
-                        .map(cosmic::Action::App);
+            Message::SwitchSearchScope(entity) => {
+                self.search_scope_model.activate(entity);
+            }
+
+            Message::SearchTracksLoaded(query, result) => {
+                if query == self.search_submitted {
+                    self.search_tracks.loading = false;
+                    match result {
+                        Ok((tracks, next_href)) => {
+                            let artwork = tracks.iter().filter_map(|t| t.artwork_url.clone()).collect::<Vec<_>>();
+                            self.search_tracks.items.extend(tracks);
+                            self.search_tracks.next_href = next_href;
+                            return self.load_artwork(artwork);
+                        }
+                        Err(err) => eprintln!("Failed to search tracks: {err}"),
                     }
                 }
             }
 
-            Message::SearchResultsLoaded(result) => {
-                self.search_results.loading = false;
-                match result {
-                    Ok((users, next_href)) => {
-                        // Queue artwork loading for new users
-                        let artwork_urls: Vec<_> = users
-                            .iter()
-                            .filter_map(|u| u.avatar_url.clone())
-                            .filter(|url| {
-                                !self.artwork_cache.contains_key(url)
-                                    && !self.artwork_loading.contains(url)
-                            })
-                            .collect();
-
-                        self.search_results.items.extend(users);
-                        self.search_results.next_href = next_href;
-
-                        if !artwork_urls.is_empty() {
-                            let tasks: Vec<Task<cosmic::Action<Message>>> = artwork_urls
-                                .into_iter()
-                                .map(|url| {
-                                    cosmic::task::message(cosmic::Action::App(Message::LoadArtwork(
-                                        url,
-                                    )))
-                                })
-                                .collect();
-                            return cosmic::task::batch(tasks);
+            Message::SearchAlbumsLoaded(query, result) => {
+                if query == self.search_submitted {
+                    self.search_albums.loading = false;
+                    match result {
+                        Ok((albums, next_href)) => {
+                            let artwork = albums.iter().filter_map(|a| a.artwork_url.clone()).collect::<Vec<_>>();
+                            self.search_albums.items.extend(albums);
+                            self.search_albums.next_href = next_href;
+                            return self.load_artwork(artwork);
                         }
+                        Err(err) => eprintln!("Failed to search albums: {err}"),
                     }
-                    Err(err) => {
-                        eprintln!("Failed to search users: {err}");
+                }
+            }
+
+            Message::SearchArtistsLoaded(query, result) => {
+                if query == self.search_submitted {
+                    self.search_artists.loading = false;
+                    match result {
+                        Ok((users, next_href)) => {
+                            let avatars = users.iter().filter_map(|u| u.avatar_url.clone()).collect::<Vec<_>>();
+                            self.search_artists.items.extend(users);
+                            self.search_artists.next_href = next_href;
+                            return self.load_artwork(avatars);
+                        }
+                        Err(err) => eprintln!("Failed to search artists: {err}"),
                     }
                 }
             }
 
             Message::LoadMoreSearchResults => {
-                if let (Some(client), Some(next_href)) =
-                    (&self.api_client, &self.search_results.next_href)
-                {
-                    self.search_results.loading = true;
-                    let client = client.clone();
-                    let next = next_href.clone();
-                    let query = self.search_query.clone();
-                    return cosmic::task::future(async move {
-                        match client.search_users(&query, Some(&next)).await {
-                            Ok((users, next)) => Message::SearchResultsLoaded(Ok((users, next))),
-                            Err(e) => Message::SearchResultsLoaded(Err(e.to_string())),
+                let Some(client) = self.api_client.clone() else {
+                    return Task::none();
+                };
+                let query = self.search_submitted.clone();
+                match self.search_scope() {
+                    SearchScope::Tracks => {
+                        if let Some(next) = self.search_tracks.next_href.clone()
+                            && !self.search_tracks.loading
+                        {
+                            self.search_tracks.loading = true;
+                            return search_tracks(client, query, Some(next));
                         }
-                    })
-                    .map(cosmic::Action::App);
+                    }
+                    SearchScope::Albums => {
+                        if let Some(next) = self.search_albums.next_href.clone()
+                            && !self.search_albums.loading
+                        {
+                            self.search_albums.loading = true;
+                            return search_albums(client, query, Some(next));
+                        }
+                    }
+                    SearchScope::Artists => {
+                        if let Some(next) = self.search_artists.next_href.clone()
+                            && !self.search_artists.loading
+                        {
+                            self.search_artists.loading = true;
+                            return search_artists(client, query, Some(next));
+                        }
+                    }
                 }
             }
 
@@ -1677,41 +1823,58 @@ impl cosmic::Application for AppModel {
             Message::RockskySessionKeyInput(input) => {
                 self.rocksky_session_key_input = input;
             }
-            Message::SaveRockskyCredentials => {
-                let api_key = self.rocksky_api_key_input.trim().to_string();
-                let shared_secret = self.rocksky_shared_secret_input.trim().to_string();
-                let session_key = self.rocksky_session_key_input.trim().to_string();
-                if api_key.is_empty() || shared_secret.is_empty() || session_key.is_empty() {
-                    self.rocksky_save_message = Some(fl!("rocksky-fields-required"));
-                } else {
-                    self.config.rocksky_api_key = Some(api_key.clone());
-                    self.config.rocksky_shared_secret = Some(shared_secret.clone());
-                    self.config.rocksky_session_key = Some(session_key.clone());
-                    if let Ok(ctx) = cosmic_config::Config::new(Self::APP_ID, Config::VERSION) {
-                        let _ = self.config.write_entry(&ctx);
+            Message::RockskyHandleInput(input) => {
+                self.rocksky_handle_input = input;
+            }
+            Message::RockskySignIn => {
+                let handle = self.rocksky_handle_input.clone();
+                self.rocksky_save_message = Some(fl!("rocksky-approve-in-browser"));
+                let (task, handle_) = cosmic::task::future(async move {
+                    let result = async {
+                        let login = rocksky::Login::start(&handle).await.map_err(|e| e.to_string())?;
+                        open::that_detached(&login.authorize_url)
+                            .map_err(|e| format!("Couldn't open your browser: {e}"))?;
+                        let handle = login.handle.clone();
+                        let session_key = login.session_key().await.map_err(|e| e.to_string())?;
+                        Ok((handle, session_key))
                     }
-                    self.rocksky_credentials = Some((api_key, shared_secret, session_key));
-                    self.rocksky_save_message = Some(fl!("rocksky-save-success"));
-                    eprintln!("[rocksky] Credentials saved to config");
+                    .await;
+                    Message::RockskySignedIn(result)
+                })
+                .abortable();
+                // Replacing an earlier sign-in drops its handle, which stops it
+                self.rocksky_sign_in = Some(handle_.abort_on_drop());
+                return task.map(cosmic::Action::App);
+            }
+            Message::CancelRockskySignIn => {
+                self.rocksky_sign_in = None;
+                self.rocksky_save_message = None;
+            }
+            Message::RockskySignedIn(result) => {
+                self.rocksky_sign_in = None;
+                match result {
+                    Ok((handle, session_key)) => {
+                        self.rocksky_handle_input = handle;
+                        self.rocksky_session_key_input = session_key;
+                        self.save_rocksky_credentials();
+                    }
+                    Err(error) => self.rocksky_save_message = Some(error),
                 }
             }
+            Message::SaveRockskyCredentials => self.save_rocksky_credentials(),
             Message::ClearRockskyCredentials => {
-                self.config.rocksky_api_key = None;
-                self.config.rocksky_shared_secret = None;
-                self.config.rocksky_session_key = None;
-                if let Ok(ctx) = cosmic_config::Config::new(Self::APP_ID, Config::VERSION) {
-                    let _ = self.config.write_entry(&ctx);
+                if let Err(e) = keyring::delete_rocksky_credentials() {
+                    eprintln!("[rocksky] Couldn't delete the credentials from the keyring: {e}");
                 }
+                self.rocksky_sign_in = None;
                 self.rocksky_credentials = None;
+                if let Some(player) = &self.player {
+                    player.set_scrobbler(None);
+                }
                 self.rocksky_api_key_input.clear();
                 self.rocksky_shared_secret_input.clear();
                 self.rocksky_session_key_input.clear();
                 self.rocksky_save_message = None;
-            }
-            Message::RockskyScrobbleResult(result) => {
-                if let Err(e) = result {
-                    eprintln!("[rocksky] Scrobble failed: {e}");
-                }
             }
         }
         Task::none()
@@ -1885,7 +2048,7 @@ impl AppModel {
         let space_m = cosmic::theme::spacing().space_m;
 
         // Left: Track info
-        let track_info: Element<_> = if let Some(track) = &self.current_track {
+        let track_info: Element<_> = if let Some(track) = self.current_track() {
             let artwork: Element<_> = if let Some(artwork_url) = &track.artwork_url {
                 if let Some(handle) = self.artwork_cache.get(artwork_url) {
                     widget::image(handle.clone())
@@ -1925,7 +2088,7 @@ impl AppModel {
             _ => "media-playback-start-symbolic",
         };
 
-        let like_button: Element<_> = if let Some(track) = &self.current_track {
+        let like_button: Element<_> = if let Some(track) = self.current_track() {
             let track_id = track.id;
             let is_liked = self.liked_track_ids.contains(&track_id);
             let icon_name = if is_liked {
@@ -1941,7 +2104,29 @@ impl AppModel {
             widget::horizontal_space().width(Length::Shrink).into()
         };
 
-        let controls = widget::row::with_capacity(4)
+        let shuffle_button = widget::tooltip(
+            widget::button::icon(widget::icon::from_name("media-playlist-shuffle-symbolic"))
+                .selected(self.config.shuffle)
+                .on_press(Message::ToggleShuffle),
+            widget::text::caption(if self.config.shuffle { fl!("shuffle-on") } else { fl!("shuffle-off") }),
+            widget::tooltip::Position::Top,
+        );
+
+        let (repeat_icon, repeat_label) = match self.config.repeat_mode {
+            RepeatMode::None => ("media-playlist-repeat-symbolic", fl!("repeat-off")),
+            RepeatMode::All => ("media-playlist-repeat-symbolic", fl!("repeat-all")),
+            RepeatMode::One => ("media-playlist-repeat-song-symbolic", fl!("repeat-one")),
+        };
+        let repeat_button = widget::tooltip(
+            widget::button::icon(widget::icon::from_name(repeat_icon))
+                .selected(self.config.repeat_mode != RepeatMode::None)
+                .on_press(Message::CycleRepeat),
+            widget::text::caption(repeat_label),
+            widget::tooltip::Position::Top,
+        );
+
+        let controls = widget::row::with_capacity(6)
+            .push(shuffle_button)
             .push(
                 widget::button::icon(widget::icon::from_name("media-skip-backward-symbolic"))
                     .on_press(Message::PreviousTrack),
@@ -1955,51 +2140,52 @@ impl AppModel {
                 widget::button::icon(widget::icon::from_name("media-skip-forward-symbolic"))
                     .on_press(Message::NextTrack),
             )
+            .push(repeat_button)
             .push(like_button)
             .spacing(space_s)
             .align_y(Alignment::Center);
 
-        // Progress display
-        let progress_display: Element<_> = if let Some(track) = &self.current_track {
+        // Progress, which can be dragged to seek once a track is loaded
+        let progress_display: Element<_> = if let Some(track) = self.current_track() {
             let duration_secs = track.duration as f32 / 1000.0;
-            let position_secs = self.playback_position;
+            let position_secs = self
+                .seek_position
+                .unwrap_or(self.playback_position)
+                .clamp(0.0, duration_secs.max(0.0));
+            let time_text = format!("{} / {}", format_time(position_secs), format_time(duration_secs));
 
-            // Format time as MM:SS
-            let format_time = |secs: f32| -> String {
-                let total_secs = secs as u64;
-                let mins = total_secs / 60;
-                let secs = total_secs % 60;
-                format!("{mins}:{secs:02}")
-            };
-
-            let progress_ratio = if duration_secs > 0.0 {
-                (position_secs / duration_secs).clamp(0.0, 1.0)
+            let can_seek = duration_secs > 0.0
+                && matches!(self.playback_status, PlaybackStatus::Playing | PlaybackStatus::Paused);
+            let progress: Element<_> = if can_seek {
+                widget::slider(0.0..=duration_secs, position_secs, Message::SeekTo)
+                    .on_release(Message::SeekReleased)
+                    .step(0.5)
+                    .width(Length::Fixed(240.0))
+                    .into()
             } else {
-                0.0
+                let ratio = if duration_secs > 0.0 { position_secs / duration_secs } else { 0.0 };
+                widget::progress_bar(0.0..=1.0, ratio)
+                    .width(Length::Fixed(240.0))
+                    .height(Length::Fixed(4.0))
+                    .into()
             };
 
-            let time_text = format!(
-                "{} / {}",
-                format_time(position_secs),
-                format_time(duration_secs)
-            );
+            let caption = match &self.playback_error {
+                Some(error) => widget::text::caption(error.clone()),
+                None => widget::text::caption(time_text),
+            };
 
             widget::column::with_capacity(2)
-                .push(
-                    widget::progress_bar(0.0..=1.0, progress_ratio)
-                        .width(Length::Fixed(200.0))
-                        .height(Length::Fixed(4.0)),
-                )
-                .push(widget::text::caption(time_text))
+                .push(progress)
+                .push(caption)
                 .spacing(space_s / 2)
                 .align_x(Alignment::Center)
                 .into()
         } else {
-            let status_text = match self.playback_status {
-                PlaybackStatus::Playing => "Playing",
-                PlaybackStatus::Paused => "Paused",
-                PlaybackStatus::Buffering => "Buffering...",
-                PlaybackStatus::Stopped => "Stopped",
+            let status_text = match (&self.playback_error, self.playback_status) {
+                (Some(error), _) => error.clone(),
+                (None, PlaybackStatus::Buffering) => "Buffering...".to_string(),
+                (None, _) => String::new(),
             };
             widget::text::caption(status_text).into()
         };
@@ -2342,7 +2528,7 @@ impl AppModel {
         // Grid of album cards - flex wrap for responsive layout
         let items: Vec<Element<_>> = filtered_albums
             .iter()
-            .map(|album| self.view_album_grid_card(album))
+            .map(|album| self.view_album_grid_card(album, false))
             .collect();
 
         let grid = widget::flex_row(items)
@@ -2356,8 +2542,9 @@ impl AppModel {
             .into()
     }
 
-    /// View for a single album card in the grid layout
-    fn view_album_grid_card(&self, album: &Album) -> Element<'_, Message> {
+    /// View for a single album card in the grid layout. `show_artist` puts the artist's
+    /// name under the title, for albums that aren't on their artist's page.
+    fn view_album_grid_card(&self, album: &Album, show_artist: bool) -> Element<'_, Message> {
         let space_s = cosmic::theme::spacing().space_s;
         let album_id = album.id;
 
@@ -2386,12 +2573,13 @@ impl AppModel {
         .max_height(66.0)
         .clip(true);
 
-        // Subtitle: "2024 · 12 tracks"
-        let subtitle_text = if let Some(release_date) = &album.release_date {
-            let year = release_date.split('-').next().unwrap_or(release_date);
-            format!("{year} · {} tracks", album.track_count)
-        } else {
-            format!("{} tracks", album.track_count)
+        // Subtitle: "2024 · 12 tracks", or "Artist · 2024"
+        let year = album.release_date.as_deref().map(|date| date.split('-').next().unwrap_or(date));
+        let subtitle_text = match (show_artist, year) {
+            (true, Some(year)) => format!("{} · {year}", album.user.username),
+            (true, None) => album.user.username.clone(),
+            (false, Some(year)) => format!("{year} · {} tracks", album.track_count),
+            (false, None) => format!("{} tracks", album.track_count),
         };
         let subtitle = widget::text::caption(subtitle_text);
 
@@ -2467,8 +2655,10 @@ impl AppModel {
         // Tab content
         let tab_content = match self.current_tab {
             LibraryTab::Overview => self.view_overview(),
+            LibraryTab::Feed => self.view_feed(),
             LibraryTab::Likes => self.view_likes(),
             LibraryTab::History => self.view_history(),
+            LibraryTab::Following => self.view_following(),
             _ => self.view_coming_soon(),
         };
 
@@ -2566,6 +2756,90 @@ impl AppModel {
             .into()
     }
 
+    fn view_feed(&self) -> Element<'_, Message> {
+        let space_s = cosmic::theme::spacing().space_s;
+        let space_m = cosmic::theme::spacing().space_m;
+
+        if self.feed.loading && self.feed.items.is_empty() {
+            return self.view_loading("Loading your feed...");
+        }
+
+        let refresh = widget::button::standard(fl!("feed-refresh"))
+            .leading_icon(widget::icon::from_name("view-refresh-symbolic"))
+            .on_press_maybe((!self.feed.loading).then_some(Message::LoadFeed));
+
+        if self.feed.items.is_empty() {
+            return widget::column::with_capacity(2)
+                .push(widget::text::body(fl!("feed-empty")))
+                .push(refresh)
+                .spacing(space_s)
+                .into();
+        }
+
+        // The whole feed is the queue when a track is played from it
+        let playlist: Vec<Track> = self.feed.items.iter().map(|item| item.track.clone()).collect();
+        let mut content = widget::column::with_capacity(self.feed.items.len() + 2)
+            .push(refresh)
+            .spacing(space_s);
+        for (index, item) in self.feed.items.iter().enumerate() {
+            let row = self.view_track_item_in_playlist(&item.track, playlist.clone(), index);
+            content = content.push(match &item.reposted_by {
+                Some(reposter) => widget::column::with_capacity(2)
+                    .push(
+                        widget::button::text(fl!("feed-reposted-by", name = reposter.username.clone()))
+                            .leading_icon(widget::icon::from_name("media-playlist-repeat-symbolic"))
+                            .on_press(Message::NavigateToArtist(
+                                reposter.id,
+                                reposter.username.clone(),
+                                reposter.avatar_url.clone(),
+                            ))
+                            .class(cosmic::theme::Button::Link)
+                            .padding(0),
+                    )
+                    .push(row)
+                    .spacing(space_s / 2)
+                    .into(),
+                None => row,
+            });
+        }
+
+        if self.feed.next_href.is_some() {
+            content = content.push(
+                widget::button::text(if self.feed.loading { "Loading..." } else { "Load More" })
+                    .on_press_maybe((!self.feed.loading).then_some(Message::LoadMoreFeed)),
+            );
+        }
+
+        widget::scrollable(widget::container(content).padding([0, space_m as u16, 120, 0])).into()
+    }
+
+    fn view_following(&self) -> Element<'_, Message> {
+        let space_s = cosmic::theme::spacing().space_s;
+        let space_m = cosmic::theme::spacing().space_m;
+
+        if self.following.loading && self.following.items.is_empty() {
+            return self.view_loading("Loading who you follow...");
+        }
+
+        if self.following.items.is_empty() {
+            return widget::text::body(fl!("following-empty")).into();
+        }
+
+        let mut content = widget::column::with_children(
+            self.following.items.iter().map(|user| self.view_user_search_result(user)),
+        )
+        .spacing(space_s);
+
+        if self.following.next_href.is_some() {
+            content = content.push(
+                widget::button::text(if self.following.loading { "Loading..." } else { "Load More" })
+                    .on_press_maybe((!self.following.loading).then_some(Message::LoadMoreFollowing)),
+            );
+        }
+
+        widget::scrollable(widget::container(content).padding([0, space_m as u16, 120, 0])).into()
+    }
+
     fn view_history(&self) -> Element<'_, Message> {
         let space_s = cosmic::theme::spacing().space_s;
         let space_m = cosmic::theme::spacing().space_m;
@@ -2615,10 +2889,7 @@ impl AppModel {
         let space_s = cosmic::theme::spacing().space_s;
 
         // Highlight currently playing track
-        let is_playing = self
-            .current_track
-            .as_ref()
-            .is_some_and(|t| t.id == track.id);
+        let is_playing = self.current_track().is_some_and(|t| t.id == track.id);
 
         // Get artwork element
         let artwork: Element<_> = if let Some(artwork_url) = &track.artwork_url {
@@ -2714,11 +2985,12 @@ impl AppModel {
             .padding(0);
 
         widget::container(
-            widget::row::with_capacity(4)
+            widget::row::with_capacity(5)
                 .push(play_button)
                 .push(info)
                 .push(widget::horizontal_space())
                 .push(duration)
+                .push(self.view_track_menu(track))
                 .spacing(space_s)
                 .align_y(Alignment::Center),
         )
@@ -2744,6 +3016,36 @@ impl AppModel {
         .into()
     }
 
+    /// The "more" button on a track row, and its menu of queue actions
+    fn view_track_menu(&self, track: &Track) -> Element<'_, Message> {
+        let button = widget::button::icon(widget::icon::from_name("view-more-symbolic"))
+            .on_press(Message::ToggleTrackMenu(track.id))
+            .class(cosmic::theme::Button::Text);
+        let mut menu = widget::popover(button).position(widget::popover::Position::Bottom);
+
+        if self.track_menu == Some(track.id) {
+            let item = |label: String, message: Message| {
+                widget::button::text(label)
+                    .on_press(message)
+                    .class(cosmic::theme::Button::MenuItem)
+                    .width(Length::Fill)
+            };
+            let items = widget::column::with_capacity(2)
+                .push(item(fl!("play-next"), Message::PlayNext(vec![track.clone()])))
+                .push(item(fl!("add-to-queue"), Message::AddToQueue(vec![track.clone()])))
+                .width(Length::Fixed(180.0));
+            menu = menu
+                .popup(
+                    widget::container(items)
+                        .padding(cosmic::theme::spacing().space_xxs)
+                        .class(cosmic::theme::Container::Dropdown),
+                )
+                .on_close(Message::CloseTrackMenu);
+        }
+
+        menu.into()
+    }
+
     fn view_coming_soon(&self) -> Element<'_, Message> {
         let content = widget::column::with_capacity(2)
             .push(widget::text::title3("Coming Soon"))
@@ -2758,13 +3060,92 @@ impl AppModel {
             .into()
     }
 
+    fn search_scope(&self) -> SearchScope {
+        self.search_scope_model.active_data::<SearchScope>().copied().unwrap_or_default()
+    }
+
+    /// The track the player is on, playing or not
+    fn current_track(&self) -> Option<&Track> {
+        self.queue_index.and_then(|index| self.queue.get(index))
+    }
+
+    /// Load the current track's artwork for the player bar
+    fn load_current_artwork(&self) -> Task<cosmic::Action<Message>> {
+        self.load_artwork(self.current_track().and_then(|t| t.artwork_url.clone()).into_iter().collect())
+    }
+
+    fn set_shuffle(&mut self, on: bool) {
+        self.config.shuffle = on;
+        self.save_config();
+        if let Some(player) = &self.player {
+            player.set_shuffle(on);
+        }
+        self.send_mpris(mpris::Update::Shuffle(on));
+    }
+
+    fn set_repeat_mode(&mut self, mode: RepeatMode) {
+        self.config.repeat_mode = mode;
+        self.save_config();
+        if let Some(player) = &self.player {
+            player.set_repeat_mode(mode);
+        }
+        self.send_mpris(mpris::Update::Repeat(mode));
+        self.update_mpris_can_go();
+    }
+
+    fn send_mpris(&self, update: mpris::Update) {
+        if let Some(mpris) = &self.mpris {
+            mpris.send(update);
+        }
+    }
+
+    /// Tell the desktop's media controls about the current track
+    fn update_mpris_track(&self) {
+        self.send_mpris(mpris::Update::Track(self.current_track().cloned().map(Box::new)));
+        self.update_mpris_can_go();
+    }
+
+    fn update_mpris_can_go(&self) {
+        let Some(index) = self.queue_index else {
+            self.send_mpris(mpris::Update::CanGo { next: false, previous: false });
+            return;
+        };
+        // Previous wraps round to the end of the queue, so it always goes somewhere
+        let next = index + 1 < self.queue.len() || self.config.repeat_mode != RepeatMode::None || self.config.autoplay;
+        self.send_mpris(mpris::Update::CanGo { next, previous: true });
+    }
+
+    fn save_config(&self) {
+        match cosmic_config::Config::new(<Self as cosmic::Application>::APP_ID, Config::VERSION) {
+            Ok(context) => {
+                if let Err(e) = self.config.write_entry(&context) {
+                    eprintln!("[config] Couldn't save the settings: {e}");
+                }
+            }
+            Err(e) => eprintln!("[config] Couldn't open the settings: {e}"),
+        }
+    }
+
+    /// Load the artwork at these URLs that isn't cached or on its way
+    fn load_artwork(&self, urls: Vec<String>) -> Task<cosmic::Action<Message>> {
+        let urls: HashSet<String> = urls
+            .into_iter()
+            .filter(|url| !self.artwork_cache.contains_key(url) && !self.artwork_loading.contains(url))
+            .collect();
+        let tasks: Vec<Task<cosmic::Action<Message>>> = urls
+            .into_iter()
+            .map(|url| cosmic::task::message(cosmic::Action::App(Message::LoadArtwork(url))))
+            .collect();
+        cosmic::task::batch(tasks)
+    }
+
     /// View for the search page
     fn view_search(&self) -> Element<'_, Message> {
         let space_s = cosmic::theme::spacing().space_s;
         let space_m = cosmic::theme::spacing().space_m;
 
         // Search input
-        let search_input = widget::text_input(fl!("search-artists"), &self.search_query)
+        let search_input = widget::text_input(fl!("search-placeholder"), &self.search_query)
             .on_input(Message::SearchQueryInput)
             .on_submit(|_| Message::SubmitSearch)
             .width(Length::Fill);
@@ -2778,39 +3159,72 @@ impl AppModel {
             .spacing(space_s)
             .align_y(Alignment::Center);
 
-        // Results
-        let results_content: Element<_> = if self.search_results.loading
-            && self.search_results.items.is_empty()
-        {
+        let tabs = widget::segmented_button::horizontal(&self.search_scope_model)
+            .on_activate(Message::SwitchSearchScope);
+
+        let scope = self.search_scope();
+        let (loading, empty, has_more) = match scope {
+            SearchScope::Tracks => (
+                self.search_tracks.loading,
+                self.search_tracks.items.is_empty(),
+                self.search_tracks.next_href.is_some(),
+            ),
+            SearchScope::Albums => (
+                self.search_albums.loading,
+                self.search_albums.items.is_empty(),
+                self.search_albums.next_href.is_some(),
+            ),
+            SearchScope::Artists => (
+                self.search_artists.loading,
+                self.search_artists.items.is_empty(),
+                self.search_artists.next_href.is_some(),
+            ),
+        };
+
+        let results_content: Element<_> = if self.search_submitted.is_empty() {
+            widget::text::body(fl!("search-prompt")).into()
+        } else if empty && loading {
             self.view_loading("Loading...")
-        } else if self.search_results.items.is_empty() && !self.search_query.is_empty() {
+        } else if empty {
             widget::text::body(fl!("no-results")).into()
-        } else if self.search_results.items.is_empty() {
-            widget::text::body("Enter a search term to find artists.").into()
         } else {
-            let user_items: Vec<Element<_>> = self
-                .search_results
-                .items
-                .iter()
-                .map(|user| self.view_user_search_result(user))
-                .collect();
+            let items: Element<_> = match scope {
+                SearchScope::Tracks => {
+                    // Playing a result queues the rest of the results after it
+                    let playlist = self.search_tracks.items.clone();
+                    widget::column::with_children(
+                        self.search_tracks
+                            .items
+                            .iter()
+                            .enumerate()
+                            .map(|(index, track)| self.view_track_item_in_playlist(track, playlist.clone(), index)),
+                    )
+                    .spacing(space_s)
+                    .into()
+                }
+                SearchScope::Albums => widget::flex_row(
+                    self.search_albums
+                        .items
+                        .iter()
+                        .map(|album| self.view_album_grid_card(album, true))
+                        .collect(),
+                )
+                .column_spacing(space_m)
+                .row_spacing(space_m)
+                .into(),
+                SearchScope::Artists => widget::column::with_children(
+                    self.search_artists.items.iter().map(|user| self.view_user_search_result(user)),
+                )
+                .spacing(space_s)
+                .into(),
+            };
 
-            let mut results = widget::column::with_children(user_items).spacing(space_s);
-
-            // Load more button
-            if self.search_results.next_href.is_some() {
+            let mut results = widget::column::with_capacity(3).push(items).spacing(space_s);
+            if has_more {
                 results = results.push(widget::vertical_space().height(Length::Fixed(8.0)));
                 results = results.push(
-                    widget::button::text(if self.search_results.loading {
-                        "Loading..."
-                    } else {
-                        "Load More"
-                    })
-                    .on_press_maybe(if self.search_results.loading {
-                        None
-                    } else {
-                        Some(Message::LoadMoreSearchResults)
-                    }),
+                    widget::button::text(if loading { "Loading..." } else { "Load More" })
+                        .on_press_maybe((!loading).then_some(Message::LoadMoreSearchResults)),
                 );
             }
 
@@ -2824,8 +3238,9 @@ impl AppModel {
                 .into()
         };
 
-        widget::column::with_capacity(2)
+        widget::column::with_capacity(3)
             .push(search_bar)
+            .push(tabs)
             .push(results_content)
             .spacing(space_m)
             .padding(space_m)
@@ -2975,97 +3390,134 @@ impl AppModel {
         let space_s = cosmic::theme::spacing().space_s;
         let space_m = cosmic::theme::spacing().space_m;
 
-        if self.current_playlist.is_empty() {
-            return widget::container(
-                widget::text::body("No tracks in queue")
-            )
-            .width(Length::Fill)
-            .padding(space_m)
-            .into();
+        let autoplay = widget::settings::item(
+            fl!("autoplay"),
+            widget::toggler(self.config.autoplay).on_toggle(|_| Message::ToggleAutoplay),
+        );
+        let autoplay_hint = widget::text::caption(fl!("autoplay-hint"));
+
+        if self.queue.is_empty() {
+            return widget::column::with_capacity(3)
+                .push(widget::text::body(fl!("queue-empty")))
+                .push(autoplay)
+                .push(autoplay_hint)
+                .spacing(space_s)
+                .padding(space_m)
+                .width(Length::Fill)
+                .into();
         }
 
         // Build list of tracks, highlighting the current one
-        let mut items = widget::column::with_capacity(self.current_playlist.len())
-            .spacing(space_s);
+        let mut items = widget::column::with_capacity(self.queue.len()).spacing(space_s);
 
-        for (idx, track) in self.current_playlist.iter().enumerate() {
-            let is_current = idx == self.playlist_index;
+        for (idx, track) in self.queue.iter().enumerate() {
+            let is_current = Some(idx) == self.queue_index;
 
             // Track number and title
-            let track_num = widget::text::caption(format!("{}.", idx + 1))
-                .width(Length::Fixed(24.0));
+            let track_num = widget::text::caption(format!("{}.", idx + 1)).width(Length::Fixed(24.0));
 
             let track_title = if is_current {
-                widget::text::body(&track.title)
-                    .class(cosmic::style::Text::Accent)
+                widget::text::body(&track.title).class(cosmic::style::Text::Accent)
             } else {
                 widget::text::body(&track.title)
             };
 
-            let track_artist = widget::text::caption(&track.user.username);
-
-            let track_duration = widget::text::caption(track.duration_formatted());
-
             let track_info = widget::column::with_capacity(2)
                 .push(track_title)
-                .push(track_artist);
+                .push(widget::text::caption(&track.user.username));
 
             let row = widget::row::with_capacity(3)
                 .push(track_num)
                 .push(track_info.width(Length::Fill))
-                .push(track_duration)
+                .push(widget::text::caption(track.duration_formatted()))
                 .spacing(space_s)
                 .align_y(Alignment::Center)
                 .padding([space_s / 2, 0]);
 
-            // Make tracks clickable to play them
-            let track_clone = track.clone();
-            let playlist_clone = self.current_playlist.clone();
-            let item: Element<_> = widget::button::custom(row)
-                .on_press(Message::PlayTrackInPlaylist(track_clone, playlist_clone, idx))
+            let play = widget::button::custom(row)
+                .on_press(Message::PlayQueueItem(idx))
                 .class(if is_current {
                     cosmic::theme::Button::HeaderBar
                 } else {
                     cosmic::theme::Button::Text
                 })
-                .width(Length::Fill)
-                .into();
+                .width(Length::Fill);
 
-            items = items.push(item);
+            // The current track can't be removed: skip it instead
+            let remove: Element<_> = if is_current {
+                widget::horizontal_space().width(Length::Fixed(32.0)).into()
+            } else {
+                widget::tooltip(
+                    widget::button::icon(widget::icon::from_name("list-remove-symbolic"))
+                        .on_press(Message::RemoveFromQueue(idx))
+                        .class(cosmic::theme::Button::Text),
+                    widget::text::caption(fl!("remove-from-queue")),
+                    widget::tooltip::Position::Left,
+                )
+                .into()
+            };
+
+            items = items.push(
+                widget::row::with_capacity(2)
+                    .push(play)
+                    .push(remove)
+                    .align_y(Alignment::Center),
+            );
         }
 
-        widget::scrollable(
-            widget::container(items)
-                .padding([0, space_m])
-                .width(Length::Fill)
-        )
-        .height(Length::Fill)
-        .into()
+        let content = widget::column::with_capacity(3)
+            .push(items)
+            .push(autoplay)
+            .push(autoplay_hint)
+            .spacing(space_m);
+
+        widget::scrollable(widget::container(content).padding([0, space_m]).width(Length::Fill))
+            .height(Length::Fill)
+            .into()
     }
 
     /// View for the Rocksky scrobbling settings drawer
     fn view_rocksky_settings(&self) -> Element<'_, Message> {
         let space_m = cosmic::theme::spacing().space_m;
         let space_s = cosmic::theme::spacing().space_s;
+        let gap = || widget::vertical_space().height(Length::Fixed(space_s as f32));
 
-        let status: Element<_> = widget::text::body(if self.rocksky_credentials.is_some() {
-            fl!("rocksky-configured")
+        let status = match &self.rocksky_credentials {
+            Some(_) if !self.config.rocksky_handle.is_empty() => {
+                fl!("rocksky-configured-as", handle = self.config.rocksky_handle.clone())
+            }
+            Some(_) => fl!("rocksky-configured"),
+            None => fl!("rocksky-not-configured"),
+        };
+
+        let sign_in: Element<_> = if self.rocksky_sign_in.is_some() {
+            widget::button::standard(fl!("rocksky-cancel"))
+                .on_press(Message::CancelRockskySignIn)
+                .into()
         } else {
-            fl!("rocksky-not-configured")
-        })
-        .into();
+            widget::button::standard(fl!("rocksky-sign-in"))
+                .on_press_maybe(
+                    (!self.rocksky_handle_input.trim().is_empty()).then_some(Message::RockskySignIn),
+                )
+                .into()
+        };
 
-        let mut col = widget::column::with_capacity(10)
+        let mut col = widget::column::with_capacity(20)
             .spacing(space_s)
-            .padding([space_m, space_m]);
-
-        col = col
-            .push(status)
-            .push(widget::vertical_space().height(Length::Fixed(space_s as f32)))
-            .push(widget::text::caption(fl!("rocksky-intro")))
-            .push(widget::vertical_space().height(Length::Fixed(space_s as f32)))
+            .padding([space_m, space_m])
+            .push(widget::text::body(status))
+            .push(gap())
+            .push(
+                widget::row::with_capacity(2)
+                    .spacing(space_s / 2)
+                    .align_y(Alignment::Center)
+                    .push(widget::text::caption(fl!("rocksky-intro")))
+                    .push(
+                        widget::button::link("rocksky.app/apikeys")
+                            .on_press(Message::LaunchUrl("https://rocksky.app/apikeys".into())),
+                    ),
+            )
             .push(widget::text::heading(fl!("rocksky-api-key")))
-            .push(widget::text::caption(fl!("rocksky-api-key-hint")))
             .push(
                 widget::text_input("", &self.rocksky_api_key_input)
                     .on_input(Message::RockskyApiKeyInput)
@@ -3073,13 +3525,26 @@ impl AppModel {
                     .width(Length::Fill),
             )
             .push(widget::text::heading(fl!("rocksky-shared-secret")))
-            .push(widget::text::caption(fl!("rocksky-shared-secret-hint")))
             .push(
                 widget::text_input("", &self.rocksky_shared_secret_input)
                     .on_input(Message::RockskySharedSecretInput)
                     .password()
                     .width(Length::Fill),
             )
+            .push(gap())
+            .push(widget::text::heading(fl!("rocksky-handle")))
+            .push(widget::text::caption(fl!("rocksky-handle-hint")))
+            .push({
+                // Without on_input the field is read-only, as it is while signing in
+                let input = widget::text_input("name.bsky.social", &self.rocksky_handle_input).width(Length::Fill);
+                if self.rocksky_sign_in.is_none() {
+                    input.on_input(Message::RockskyHandleInput).on_submit(|_| Message::RockskySignIn)
+                } else {
+                    input
+                }
+            })
+            .push(sign_in)
+            .push(gap())
             .push(widget::text::heading(fl!("rocksky-session-key")))
             .push(widget::text::caption(fl!("rocksky-session-key-hint")))
             .push(
@@ -3088,10 +3553,10 @@ impl AppModel {
                     .password()
                     .width(Length::Fill),
             )
-            .push(widget::vertical_space().height(Length::Fixed(space_s as f32)))
+            .push(gap())
             .push(
                 widget::button::suggested(fl!("rocksky-save"))
-                    .on_press(Message::SaveRockskyCredentials),
+                    .on_press_maybe(self.rocksky_sign_in.is_none().then_some(Message::SaveRockskyCredentials)),
             );
 
         if let Some(msg) = &self.rocksky_save_message {
@@ -3107,6 +3572,100 @@ impl AppModel {
 
         col.into()
     }
+
+    /// Check the Rocksky fields and save them to the keyring.
+    fn save_rocksky_credentials(&mut self) {
+        let credentials = RockskyCredentials {
+            api_key: self.rocksky_api_key_input.trim().to_string(),
+            shared_secret: self.rocksky_shared_secret_input.trim().to_string(),
+            session_key: self.rocksky_session_key_input.trim().to_string(),
+        };
+        let problem = if credentials.api_key.is_empty() || credentials.shared_secret.is_empty() {
+            Some(fl!("rocksky-keys-required"))
+        } else if credentials.session_key.is_empty() {
+            Some(fl!("rocksky-session-required"))
+        } else if rocksky::session_key_did(&credentials.session_key).is_none() {
+            Some(fl!("rocksky-invalid-session-key"))
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.rocksky_save_message = Some(problem);
+            return;
+        }
+
+        match keyring::store_rocksky_credentials(&credentials) {
+            Ok(()) => {
+                self.config.rocksky_handle = self.rocksky_handle_input.trim().trim_start_matches('@').to_string();
+                self.save_config();
+                if let Some(player) = &self.player {
+                    player.set_scrobbler(Some(credentials.clone()));
+                }
+                self.rocksky_credentials = Some(credentials);
+                self.rocksky_save_message = Some(fl!("rocksky-save-success"));
+            }
+            Err(e) => {
+                self.rocksky_save_message = Some(fl!("rocksky-save-failed", error = e.to_string()));
+            }
+        }
+    }
+}
+
+fn search_tracks(client: SoundCloudClient, query: String, next: Option<String>) -> Task<cosmic::Action<Message>> {
+    cosmic::task::future(async move {
+        let result = client.search_tracks(&query, next.as_deref()).await.map_err(|e| e.to_string());
+        Message::SearchTracksLoaded(query, result)
+    })
+    .map(cosmic::Action::App)
+}
+
+fn search_albums(client: SoundCloudClient, query: String, next: Option<String>) -> Task<cosmic::Action<Message>> {
+    cosmic::task::future(async move {
+        let result = client.search_albums(&query, next.as_deref()).await.map_err(|e| e.to_string());
+        Message::SearchAlbumsLoaded(query, result)
+    })
+    .map(cosmic::Action::App)
+}
+
+fn search_artists(client: SoundCloudClient, query: String, next: Option<String>) -> Task<cosmic::Action<Message>> {
+    cosmic::task::future(async move {
+        let result = client.search_users(&query, next.as_deref()).await.map_err(|e| e.to_string());
+        Message::SearchArtistsLoaded(query, result)
+    })
+    .map(cosmic::Action::App)
+}
+
+/// The Rocksky credentials in the keyring. Older versions kept them in the config file, so
+/// move any found there into the keyring, and clear them from the config.
+fn load_rocksky_credentials(config: &mut Config) -> Option<RockskyCredentials> {
+    match keyring::get_rocksky_credentials() {
+        Ok(Some(credentials)) => return Some(credentials),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("[rocksky] Couldn't read the credentials from the keyring: {e}");
+            return None;
+        }
+    }
+
+    let field = |value: &Option<String>| value.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(String::from);
+    let legacy = RockskyCredentials {
+        api_key: field(&config.rocksky_api_key)?,
+        shared_secret: field(&config.rocksky_shared_secret)?,
+        session_key: field(&config.rocksky_session_key)?,
+    };
+    match keyring::store_rocksky_credentials(&legacy) {
+        Ok(()) => {
+            config.rocksky_api_key = None;
+            config.rocksky_shared_secret = None;
+            config.rocksky_session_key = None;
+            if let Ok(ctx) = cosmic_config::Config::new(<AppModel as cosmic::Application>::APP_ID, Config::VERSION) {
+                let _ = config.write_entry(&ctx);
+            }
+            eprintln!("[rocksky] Moved the credentials from the config file to the keyring");
+        }
+        Err(e) => eprintln!("[rocksky] Couldn't move the credentials to the keyring: {e}"),
+    }
+    Some(legacy)
 }
 
 /// The context page to display in the context drawer.

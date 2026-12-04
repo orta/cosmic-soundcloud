@@ -5,6 +5,7 @@ mod audio;
 mod config;
 mod i18n;
 mod keyring;
+mod mpris;
 
 fn main() -> cosmic::iced::Result {
     // Get the system's preferred languages.

@@ -163,36 +163,27 @@ const ROCKSKY_SHARED_SECRET: &str = "rocksky_shared_secret";
 const ROCKSKY_SESSION_KEY: &str = "rocksky_session_key";
 
 /// Store Rocksky credentials in the system keyring
-pub fn store_rocksky_credentials(
-    api_key: &str,
-    shared_secret: &str,
-    session_key: &str,
-) -> Result<(), keyring::Error> {
-    Entry::new(SERVICE_NAME, ROCKSKY_API_KEY)?.set_password(api_key)?;
-    Entry::new(SERVICE_NAME, ROCKSKY_SHARED_SECRET)?.set_password(shared_secret)?;
-    Entry::new(SERVICE_NAME, ROCKSKY_SESSION_KEY)?.set_password(session_key)?;
+pub fn store_rocksky_credentials(credentials: &RockskyCredentials) -> Result<(), keyring::Error> {
+    Entry::new(SERVICE_NAME, ROCKSKY_API_KEY)?.set_password(&credentials.api_key)?;
+    Entry::new(SERVICE_NAME, ROCKSKY_SHARED_SECRET)?.set_password(&credentials.shared_secret)?;
+    Entry::new(SERVICE_NAME, ROCKSKY_SESSION_KEY)?.set_password(&credentials.session_key)?;
     Ok(())
 }
 
 /// Retrieve Rocksky credentials from the system keyring.
 /// Returns None if any credential is missing.
-pub fn get_rocksky_credentials() -> Result<Option<(String, String, String)>, keyring::Error> {
-    let api_key = match Entry::new(SERVICE_NAME, ROCKSKY_API_KEY)?.get_password() {
-        Ok(v) => v,
-        Err(keyring::Error::NoEntry) => return Ok(None),
-        Err(e) => return Err(e),
+pub fn get_rocksky_credentials() -> Result<Option<RockskyCredentials>, keyring::Error> {
+    let read = |key| match Entry::new(SERVICE_NAME, key)?.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e),
     };
-    let shared_secret = match Entry::new(SERVICE_NAME, ROCKSKY_SHARED_SECRET)?.get_password() {
-        Ok(v) => v,
-        Err(keyring::Error::NoEntry) => return Ok(None),
-        Err(e) => return Err(e),
+    let (Some(api_key), Some(shared_secret), Some(session_key)) =
+        (read(ROCKSKY_API_KEY)?, read(ROCKSKY_SHARED_SECRET)?, read(ROCKSKY_SESSION_KEY)?)
+    else {
+        return Ok(None);
     };
-    let session_key = match Entry::new(SERVICE_NAME, ROCKSKY_SESSION_KEY)?.get_password() {
-        Ok(v) => v,
-        Err(keyring::Error::NoEntry) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    Ok(Some((api_key, shared_secret, session_key)))
+    Ok(Some(RockskyCredentials { api_key, shared_secret, session_key }))
 }
 
 /// Delete Rocksky credentials from the system keyring
