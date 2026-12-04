@@ -29,6 +29,14 @@ pub struct TrackUser {
     pub avatar_url: Option<String>,
 }
 
+/// A track in the feed of the people the user follows
+#[derive(Debug, Clone)]
+pub struct FeedItem {
+    pub track: Track,
+    /// Who reposted the track, when it's a repost rather than something they posted
+    pub reposted_by: Option<TrackUser>,
+}
+
 /// Audio transcoding format
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TranscodingFormat {

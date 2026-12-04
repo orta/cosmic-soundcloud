@@ -43,8 +43,10 @@ private struct SidebarView: View {
         List(selection: $app.selection) {
             Section("Library") {
                 Label("Home", systemImage: "house").tag(SidebarItem.home)
+                Label("Feed", systemImage: "dot.radiowaves.up.forward").tag(SidebarItem.feed)
                 Label("Likes", systemImage: "heart").tag(SidebarItem.likes)
                 Label("History", systemImage: "clock").tag(SidebarItem.history)
+                Label("Following", systemImage: "person.2").tag(SidebarItem.following)
             }
             Section("Discover") {
                 Label("Search", systemImage: "magnifyingglass").tag(SidebarItem.search)
@@ -80,10 +82,14 @@ private struct DetailView: View {
             switch app.selection ?? .home {
             case .home:
                 HomeView()
+            case .feed:
+                FeedView()
             case .likes:
                 LikesView()
             case .history:
                 HistoryView()
+            case .following:
+                FollowingView()
             case .search:
                 SearchView()
             case .recommendations:

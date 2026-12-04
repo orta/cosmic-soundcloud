@@ -78,6 +78,10 @@ private struct NavigationMenuItems: View {
                 .keyboardShortcut("4")
             Button("Claude") { app.selection = .claude }
                 .keyboardShortcut("5")
+            Button("Feed") { app.selection = .feed }
+                .keyboardShortcut("6")
+            Button("Following") { app.selection = .following }
+                .keyboardShortcut("7")
             Button("Search") { app.focusSearch() }
                 .keyboardShortcut("f")
         }

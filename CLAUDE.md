@@ -24,6 +24,7 @@ A Cargo workspace with two front-ends sharing one Rust core:
 - **`crates/soundcloud-core`** - UI-independent Rust shared by both apps:
   - `api/` - SoundCloud api-v2 client (`SoundCloudClient`) and response types:
     - `get_stream_url()` is the COSMIC app's path.
+    - `get_history()` and `get_feed()` read wrapper entries leniently: `/me/play-history/tracks` wraps tracks as `{played_at, track}`, and `/stream` as `{type, track, user}`. They skip entries that are null, not tracks, or unreadable, rather than failing the page.
     - `get_stream(track, fairplay)` returns `Stream::{Clear, FairPlay, UnsupportedDrm}`. The FairPlay variant carries the `licenseAuthToken`, and `FAIRPLAY_LICENSE_URL` documents the licence exchange.
     - `session.rs` keeps the sign-in alive. soundcloud.com's `oauth_token` is a JWT that expires a day after it's issued. Every request checks its `exp` and renews it 5 minutes early with the `oauth_refresh_token` cookie at `TOKEN_URL`. `SoundCloudClient::with_refresh_token` takes a `SessionListener`, which both apps implement as `SessionStore` (in Swift and in `src/keyring.rs`). It hears each renewed pair, which the apps save because refresh tokens are single-use. It also hears, once, that the sign-in was rejected, which the apps show as an expired sign-in. A rejection is a failed renewal of an expired token or a 401 from api-v2, but not from the public API's stream lookup.
   - `audio/` - `AudioPlayer` thread (rodio output, HLS segment download, disk cache for preloading, DRM detection)

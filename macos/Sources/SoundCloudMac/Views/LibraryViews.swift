@@ -80,6 +80,49 @@ struct LikesView: View {
     }
 }
 
+struct FeedView: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let feed = app.feed
+        FeedTrackTable(
+            feed: feed,
+            track: \.track,
+            reposter: \.repostedBy,
+            emptyTitle: "Nothing in Your Feed",
+            emptySymbol: "dot.radiowaves.up.forward",
+            emptyMessage: "Tracks that the people you follow post or repost appear here."
+        )
+        .navigationTitle("Feed")
+        .toolbar {
+            ToolbarItem {
+                Button {
+                    Task { await feed.reload() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .disabled(feed.isLoading)
+                .help("Check for new tracks")
+            }
+        }
+    }
+}
+
+struct FollowingView: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        UserFeedList(feed: app.following) {
+            ContentUnavailableView(
+                "Not Following Anyone",
+                systemImage: "person.2",
+                description: Text("Artists you follow on SoundCloud appear here.")
+            )
+        }
+        .navigationTitle("Following")
+    }
+}
+
 struct HistoryView: View {
     @Environment(AppModel.self) private var app
 

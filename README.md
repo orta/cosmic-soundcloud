@@ -4,7 +4,7 @@ A native SoundCloud client for the COSMIC desktop environment, with a SwiftUI si
 
 ## Features
 
-- Browse your SoundCloud library with your liked tracks and listening history
+- Browse your SoundCloud library: your feed, liked tracks, listening history and the artists you follow
 - Search for tracks, albums and artists
 - Play tracks with a built-in audio player: seeking, shuffle, repeat, and a queue you can add to and edit
 - Keep playing similar tracks, which SoundCloud suggests, when the queue runs out

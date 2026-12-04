@@ -6,8 +6,10 @@ import SoundCloudCore
 
 enum SidebarItem: Hashable {
     case home
+    case feed
     case likes
     case history
+    case following
     case search
     case recommendations
     case claude
@@ -69,6 +71,9 @@ final class AppModel {
 
     private(set) var likes = Feed<Track>.empty
     private(set) var history = Feed<Track>.empty
+    /// Tracks the people the user follows posted or reposted
+    private(set) var feed = Feed<FeedItem>.empty
+    private(set) var following = Feed<User>.empty
     private(set) var recommendations = Feed<Playlist>.empty
     /// Tracks known to be liked: the loaded pages of likes plus likes made in this session.
     private(set) var likedTrackIDs: Set<UInt64> = []
@@ -172,6 +177,8 @@ final class AppModel {
         me = nil
         likes = .empty
         history = .empty
+        feed = .empty
+        following = .empty
         recommendations = .empty
         likedTrackIDs = []
         artists = [:]
@@ -198,6 +205,14 @@ final class AppModel {
         history = Feed { next in
             let page = try await client.history(nextHref: next)
             return (page.tracks, page.nextHref)
+        }
+        feed = Feed { next in
+            let page = try await client.feed(nextHref: next)
+            return (page.items, page.nextHref)
+        }
+        following = Feed { next in
+            let page = try await client.followings(userId: userID, nextHref: next)
+            return (page.users, page.nextHref)
         }
         recommendations = Feed { _ in
             (try await client.recommendations(), nil)

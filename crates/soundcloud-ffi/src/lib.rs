@@ -209,6 +209,20 @@ pub struct UserPage {
     pub next_href: Option<String>,
 }
 
+/// A track in the feed of the people the user follows
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FeedItem {
+    pub track: Track,
+    /// Who reposted the track, when it's a repost rather than something they posted
+    pub reposted_by: Option<TrackUser>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FeedPage {
+    pub items: Vec<FeedItem>,
+    pub next_href: Option<String>,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct AlbumPage {
     pub albums: Vec<Album>,
@@ -272,6 +286,12 @@ pub struct RockskyCredentials {
 impl From<sc::api::TrackUser> for TrackUser {
     fn from(u: sc::api::TrackUser) -> Self {
         Self { id: u.id, username: u.username, avatar_url: u.avatar_url }
+    }
+}
+
+impl From<sc::api::FeedItem> for FeedItem {
+    fn from(item: sc::api::FeedItem) -> Self {
+        Self { track: item.track.into(), reposted_by: item.reposted_by.map(Into::into) }
     }
 }
 
@@ -548,6 +568,26 @@ impl SoundCloudClient {
     pub async fn history(&self, next_href: Option<String>) -> Result<TrackPage, CoreError> {
         let client = self.inner.clone();
         on_runtime(async move { Ok(track_page(client.get_history(next_href.as_deref()).await?)) }).await
+    }
+
+    /// Tracks that the people the user follows posted or reposted, newest first
+    pub async fn feed(&self, next_href: Option<String>) -> Result<FeedPage, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move {
+            let (items, next_href) = client.get_feed(next_href.as_deref()).await?;
+            Ok(FeedPage { items: into_vec(items), next_href })
+        })
+        .await
+    }
+
+    /// The people a user follows, most recently followed first
+    pub async fn followings(&self, user_id: u64, next_href: Option<String>) -> Result<UserPage, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move {
+            let (users, next_href) = client.get_followings(user_id, next_href.as_deref()).await?;
+            Ok(UserPage { users: into_vec(users), next_href })
+        })
+        .await
     }
 
     pub async fn user(&self, user_id: u64) -> Result<User, CoreError> {

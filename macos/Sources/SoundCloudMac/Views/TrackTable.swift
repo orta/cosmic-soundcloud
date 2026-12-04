@@ -8,6 +8,8 @@ import SwiftUI
 private struct TrackRow: Identifiable {
     let id: Int
     let track: Track
+    /// Who reposted the track, in the feed
+    let reposter: TrackUser?
 }
 
 /// Tracks in a sortable-looking Music-style table. Double-click (or Return) plays from
@@ -21,13 +23,17 @@ struct TrackTable: View {
     let tracks: [Track]
     /// Called when the last row scrolls into view, to fetch the next page.
     var onReachEnd: (@MainActor () -> Void)?
+    /// Who reposted each track, in the feed. Empty elsewhere.
+    var reposters: [TrackUser?] = []
 
     @Environment(AppModel.self) private var app
     @Environment(PlayerModel.self) private var player
     @State private var selection: Set<Int> = []
 
     var body: some View {
-        let rows = tracks.enumerated().map { TrackRow(id: $0.offset, track: $0.element) }
+        let rows = tracks.enumerated().map { index, track in
+            TrackRow(id: index, track: track, reposter: reposters.indices.contains(index) ? reposters[index] : nil)
+        }
         let lastID = rows.last?.id
         let currentID = player.currentTrack?.id
 
@@ -54,8 +60,17 @@ struct TrackTable: View {
             .width(min: 160, ideal: 320)
 
             TableColumn("Artist") { row in
-                ArtistLink(user: row.track.user)
-                    .environment(app)
+                HStack(spacing: 4) {
+                    ArtistLink(user: row.track.user)
+                    if let reposter = row.reposter {
+                        Image(systemName: "arrow.2.squarepath")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help("Reposted by \(reposter.username)")
+                            .accessibilityLabel("Reposted by \(reposter.username)")
+                    }
+                }
+                .environment(app)
             }
             .width(min: 100, ideal: 180)
 
@@ -83,7 +98,10 @@ struct TrackTable: View {
         }
         .contextMenu(forSelectionType: Int.self) { ids in
             if let index = ids.min(), tracks.indices.contains(index) {
-                TrackMenuItems(track: tracks[index]) { play(from: index) }
+                TrackMenuItems(
+                    track: tracks[index],
+                    reposter: reposters.indices.contains(index) ? reposters[index] : nil
+                ) { play(from: index) }
                     .environment(app)
             }
         } primaryAction: { ids in
@@ -126,6 +144,8 @@ private struct TrackArtworkCell: View {
 /// Context menu actions for a track.
 struct TrackMenuItems: View {
     let track: Track
+    /// Who reposted the track, in the feed
+    var reposter: TrackUser?
     let play: @MainActor () -> Void
     @Environment(AppModel.self) private var app
 
@@ -136,6 +156,9 @@ struct TrackMenuItems: View {
         Divider()
         Button(app.isLiked(track) ? "Unlike" : "Like") { app.toggleLike(track) }
         Button("Go to \(track.user.username)") { app.showArtist(track.user) }
+        if let reposter, reposter.id != track.user.id {
+            Button("Go to \(reposter.username)") { app.showArtist(reposter) }
+        }
         Menu("Ask Claude") {
             Button("Similar Songs") { app.askClaude(.songs, about: track.claudeSeed) }
             Button("Similar Artists") { app.askClaude(.artists, about: track.user.username) }
@@ -152,16 +175,38 @@ struct TrackMenuItems: View {
 }
 
 /// A `TrackTable` over a paginated feed, with loading, empty and error states.
-struct FeedTrackTable: View {
-    let feed: Feed<Track>
+struct FeedTrackTable<Item: Sendable>: View {
+    let feed: Feed<Item>
+    let track: (Item) -> Track
+    let reposter: (Item) -> TrackUser?
     let emptyTitle: String
     let emptySymbol: String
     let emptyMessage: String
 
+    init(
+        feed: Feed<Item>,
+        track: @escaping (Item) -> Track,
+        reposter: @escaping (Item) -> TrackUser?,
+        emptyTitle: String,
+        emptySymbol: String,
+        emptyMessage: String
+    ) {
+        self.feed = feed
+        self.track = track
+        self.reposter = reposter
+        self.emptyTitle = emptyTitle
+        self.emptySymbol = emptySymbol
+        self.emptyMessage = emptyMessage
+    }
+
     var body: some View {
         Group {
             if !feed.items.isEmpty {
-                TrackTable(tracks: feed.items, onReachEnd: feed.hasMore ? loadMore : nil)
+                TrackTable(
+                    tracks: feed.items.map(track),
+                    onReachEnd: feed.hasMore ? loadMore : nil,
+                    reposters: feed.items.map(reposter)
+                )
             } else if !feed.hasLoaded || feed.isLoading {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -176,5 +221,18 @@ struct FeedTrackTable: View {
 
     private func loadMore() {
         Task { await feed.loadMore() }
+    }
+}
+
+extension FeedTrackTable where Item == Track {
+    init(feed: Feed<Track>, emptyTitle: String, emptySymbol: String, emptyMessage: String) {
+        self.init(
+            feed: feed,
+            track: { $0 },
+            reposter: { _ in nil },
+            emptyTitle: emptyTitle,
+            emptySymbol: emptySymbol,
+            emptyMessage: emptyMessage
+        )
     }
 }

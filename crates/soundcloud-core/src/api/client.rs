@@ -9,8 +9,8 @@ use std::sync::Arc;
 use super::session::{Session, SessionListener, SessionTokens};
 
 use super::types::{
-    Album, AlbumsResponse, LikesResponse, OfficialStreams, Playlist, Stream, StreamUrlResponse, Track, Transcoding,
-    TracksResponse, User,
+    Album, AlbumsResponse, FeedItem, LikesResponse, OfficialStreams, Playlist, Stream, StreamUrlResponse, Track,
+    TrackUser, Transcoding, TracksResponse, User,
 };
 
 const SOUNDCLOUD_API_V2: &str = "https://api-v2.soundcloud.com";
@@ -54,6 +54,33 @@ fn history_track(entry: serde_json::Value) -> Option<Track> {
         Ok(track) => Some(track),
         Err(e) => {
             eprintln!("[api] Skipping a play-history entry that couldn't be read: {e}");
+            None
+        }
+    }
+}
+
+/// Read an entry of the feed. Playlists and albums are left out, as are tracks that
+/// can't be read.
+fn feed_item(entry: serde_json::Value) -> Option<FeedItem> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(rename = "type")]
+        kind: String,
+        track: Option<serde_json::Value>,
+        /// Who posted or reposted it
+        user: Option<TrackUser>,
+    }
+
+    let entry: Entry = serde_json::from_value(entry).ok()?;
+    let reposted_by = match entry.kind.as_str() {
+        "track" => None,
+        "track-repost" => entry.user,
+        _ => return None,
+    };
+    match serde_json::from_value(entry.track?) {
+        Ok(track) => Some(FeedItem { track, reposted_by }),
+        Err(e) => {
+            eprintln!("[api] Skipping a feed entry that couldn't be read: {e}");
             None
         }
     }
@@ -278,6 +305,25 @@ impl SoundCloudClient {
             .get_page::<serde_json::Value>("/me/play-history/tracks?limit=25&linked_partitioning=1", next_href)
             .await?;
         Ok((entries.into_iter().filter_map(history_track).collect(), next_href))
+    }
+
+    /// The feed (api-v2 calls it the stream): tracks that the people the user follows posted
+    /// or reposted, newest first
+    pub async fn get_feed(&self, next_href: Option<&str>) -> Result<(Vec<FeedItem>, Option<String>), ApiError> {
+        let (entries, next_href) = self
+            .get_page::<serde_json::Value>("/stream?limit=25&linked_partitioning=1", next_href)
+            .await?;
+        Ok((entries.into_iter().filter_map(feed_item).collect(), next_href))
+    }
+
+    /// The people a user follows, most recently followed first
+    pub async fn get_followings(
+        &self,
+        user_id: u64,
+        next_href: Option<&str>,
+    ) -> Result<(Vec<User>, Option<String>), ApiError> {
+        self.get_page(&format!("/users/{user_id}/followings?limit=50&linked_partitioning=1"), next_href)
+            .await
     }
 
     /// Get any user's profile by ID
@@ -733,6 +779,29 @@ mod tests {
 
         let (tracks, next) = client.get_history(None).await.unwrap();
         assert_eq!(tracks.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(next.as_deref(), Some("NEXT"));
+    }
+
+    #[tokio::test]
+    async fn reads_tracks_and_reposts_from_the_feed() {
+        let feed = serde_json::json!({
+            "collection": [
+                { "type": "track", "user": { "id": 10, "username": "Artist" }, "track": { "id": 1, "title": "Posted" } },
+                { "type": "track-repost", "user": { "id": 20, "username": "Friend" }, "track": { "id": 2, "title": "Reposted" } },
+                { "type": "playlist", "user": { "id": 10, "username": "Artist" }, "playlist": { "id": 3, "title": "An Album" } },
+                { "type": "track", "user": { "id": 10, "username": "Artist" }, "track": null },
+            ],
+            "next_href": "NEXT",
+        });
+        let (base_url, _) = serve(vec![(200, feed.to_string())]).await;
+        let client = SoundCloudClient::new(jwt(3600)).with_api_base(base_url);
+
+        let (items, next) = client.get_feed(None).await.unwrap();
+        let read: Vec<_> = items
+            .iter()
+            .map(|item| (item.track.id, item.reposted_by.as_ref().map(|user| user.username.as_str())))
+            .collect();
+        assert_eq!(read, vec![(1, None), (2, Some("Friend"))]);
         assert_eq!(next.as_deref(), Some("NEXT"));
     }
 

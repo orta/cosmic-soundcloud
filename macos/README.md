@@ -108,7 +108,7 @@ SwiftUI views ──► AppModel / PlayerModel (@Observable, main actor)
 
 - DRM-only tracks (many label uploads) play in the app, using FairPlay. On Linux they open in the browser.
 - Audio streams through `AVPlayer`, so tracks start without first downloading every segment.
-- Library, Likes and History are sidebar items rather than tabs. The placeholder tabs (Playlists, Albums, Stations, Following) aren't there.
+- Feed, Likes, History and Following are sidebar items rather than tabs. The placeholder tabs (Playlists, Albums, Stations) aren't there.
 - The volume slider sets the app's volume rather than the system volume.
 - Rocksky credentials live in the keychain instead of a config file.
 - There's a Claude page for recommendations. Its logic is in the core (`claude`, `matching`), so the COSMIC app could add one too.
