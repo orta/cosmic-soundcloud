@@ -395,6 +395,14 @@ impl SoundCloudClient {
         Ok((tracks.collection, tracks.next_href))
     }
 
+    /// A user's most played tracks, as on the "Popular tracks" list of their profile
+    pub async fn get_user_top_tracks(&self, user_id: u64) -> Result<Vec<Track>, ApiError> {
+        let (tracks, _) = self
+            .get_page(&format!("/users/{user_id}/toptracks?limit=10&linked_partitioning=1"), None)
+            .await?;
+        Ok(tracks)
+    }
+
     /// Fetch full track details for multiple track IDs in batches
     pub async fn get_tracks_by_ids(&self, ids: &[u64]) -> Result<Vec<Track>, ApiError> {
         let mut all_tracks = Vec::with_capacity(ids.len());
@@ -803,6 +811,23 @@ mod tests {
             .collect();
         assert_eq!(read, vec![(1, None), (2, Some("Friend"))]);
         assert_eq!(next.as_deref(), Some("NEXT"));
+    }
+
+    #[tokio::test]
+    async fn reads_a_users_top_tracks() {
+        let top = serde_json::json!({
+            "collection": [
+                { "id": 1, "title": "Hit", "playback_count": 900 },
+                { "id": 2, "title": "Also Big", "playback_count": 500 },
+            ],
+            "next_href": "NEXT",
+        });
+        let (base_url, _) = serve(vec![(200, top.to_string())]).await;
+        let client = SoundCloudClient::new(jwt(3600)).with_api_base(base_url);
+
+        let tracks = client.get_user_top_tracks(7).await.unwrap();
+        let read: Vec<_> = tracks.iter().map(|t| (t.id, t.playback_count)).collect();
+        assert_eq!(read, vec![(1, 900), (2, 500)]);
     }
 
     #[tokio::test]

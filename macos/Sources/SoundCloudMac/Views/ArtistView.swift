@@ -5,6 +5,7 @@ import SwiftUI
 
 struct ArtistView: View {
     let model: ArtistModel
+    @Environment(AppModel.self) private var app
 
     var body: some View {
         @Bindable var model = model
@@ -16,6 +17,7 @@ struct ArtistView: View {
             Picker("Show", selection: $model.tab) {
                 Text("Albums").tag(ArtistTab.albums)
                 Text("Tracks").tag(ArtistTab.tracks)
+                Text("About").tag(ArtistTab.about)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -35,10 +37,15 @@ struct ArtistView: View {
                     emptySymbol: "waveform",
                     emptyMessage: "\(model.name) hasn't uploaded any tracks."
                 )
+            case .about:
+                ArtistAboutView(model: model)
             }
         }
         .navigationTitle(model.name)
         .task { await model.load() }
+        // Claude takes a while, so ask while the page is open, and stop on leaving it
+        .onAppear { model.askAboutIfNeeded(likes: app.likes.items) }
+        .onDisappear { model.cancelAbout() }
     }
 }
 

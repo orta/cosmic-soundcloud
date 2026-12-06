@@ -71,6 +71,18 @@ The Claude page (⌘5) asks [Claude Code](https://claude.com/claude-code) for re
 
 The CLI runs with no tools and no MCP servers, and saves no session. Answers take about 10 seconds. If no good match turns up on SoundCloud, the row links to soundcloud.com's own search instead.
 
+### About an Artist
+
+An artist page's **About** tab is Claude telling you about them. The app starts asking when the page opens, and stops if you leave before the answer arrives, which takes 20 to 30 seconds. Claude gets what the page knows: the releases, the most played tracks and your likes. Then it writes:
+
+- a short bio, and which release to start with
+- how their sound changed over time, with the releases from each era
+- how they fit your taste, from your likes
+- deep cuts: songs fans love that aren't the most played
+- the scene they came from, and a few stories
+
+Claude can only name releases that are on the page, so each one plays when you click it. It checks that the account is the artist it knows, and says so if it isn't sure. When it doesn't know the artist, it only describes the page.
+
 ## How It Fits Together
 
 ```text
@@ -111,7 +123,7 @@ SwiftUI views ──► AppModel / PlayerModel (@Observable, main actor)
 - Feed, Likes, History and Following are sidebar items rather than tabs. The placeholder tabs (Playlists, Albums, Stations) aren't there.
 - The volume slider sets the app's volume rather than the system volume.
 - Rocksky credentials live in the keychain instead of a config file.
-- There's a Claude page for recommendations. Its logic is in the core (`claude`, `matching`), so the COSMIC app could add one too.
+- There's a Claude page for recommendations, and an About tab on artist pages. Their logic is in the core (`claude`, `claude::about`, `matching`), so the COSMIC app could add them too.
 - The queue can be reordered by dragging.
 - Tracks are scrobbled once they actually start playing, rather than when they're requested.
 

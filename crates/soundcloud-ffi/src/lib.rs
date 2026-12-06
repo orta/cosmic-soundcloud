@@ -6,7 +6,7 @@
 //! needs no FFI dependency. Swift sees them as plain value types (`Track`, `User`, ...),
 //! [`SoundCloudClient`] as a class with `async throws` methods, [`PlaybackController`]
 //! as a class that reports back through the [`PlayerObserver`] protocol, and
-//! [`ClaudeQuestion`] as a cancellable request for recommendations from `claude -p`.
+//! [`ClaudeQuestion`] and [`ArtistAboutQuestion`] as cancellable requests to `claude -p`.
 //!
 //! Everything asynchronous runs on one shared Tokio runtime (reqwest needs a Tokio reactor);
 //! Swift awaits the results from its own executor.
@@ -274,6 +274,96 @@ pub struct ClaudeRequest {
     pub likes: Vec<String>,
 }
 
+/// An album, EP, single or compilation on an artist's page, for [`ArtistAboutRequest`]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AboutRelease {
+    pub id: u64,
+    pub title: String,
+    /// SoundCloud's `set_type`: "album", "ep", "single", "compilation", ...
+    pub kind: Option<String>,
+    pub year: Option<u32>,
+    pub track_count: u32,
+}
+
+/// One of an artist's tracks, for [`ArtistAboutRequest`]
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AboutTrack {
+    pub id: u64,
+    pub title: String,
+    pub plays: u64,
+}
+
+/// What an artist's page knows, for Claude to tell the listener about them
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ArtistAboutRequest {
+    /// The SoundCloud account's name
+    pub name: String,
+    pub profile_url: Option<String>,
+    pub followers: u32,
+    pub track_count: u32,
+    pub releases: Vec<AboutRelease>,
+    /// The artist's tracks the page knows, such as their most played and latest uploads
+    pub tracks: Vec<AboutTrack>,
+    /// Titles of the artist's tracks the listener likes
+    pub liked_tracks: Vec<String>,
+    /// Other tracks the listener likes, as "artist – title"
+    pub other_likes: Vec<String>,
+}
+
+/// How well Claude knows an artist
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ArtistFamiliarity {
+    WellKnown,
+    SomewhatKnown,
+    /// Claude doesn't know them: the bio only describes the page, and the rest is empty
+    Unknown,
+}
+
+/// What Claude says about an artist. Releases are the IDs of [`AboutRelease`]s, and tracks
+/// the IDs of [`AboutTrack`]s, from the request.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ArtistAbout {
+    pub familiarity: ArtistFamiliarity,
+    /// Why the account might not be the artist Claude knows
+    pub identity_note: Option<String>,
+    /// Who they are, in two or three sentences
+    pub bio: String,
+    pub start_with: Option<AboutStartWith>,
+    /// How their sound changed, oldest first
+    pub eras: Vec<AboutEra>,
+    /// How the artist fits the listener's likes
+    pub for_you: Option<String>,
+    /// Songs fans love that aren't the most played
+    pub deep_cuts: Vec<AboutDeepCut>,
+    /// The scene they came from, their peers and influences
+    pub scene: Option<String>,
+    pub stories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AboutStartWith {
+    pub release_id: u64,
+    pub reason: String,
+}
+
+/// A stretch of an artist's career, e.g. "2014–2016"
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AboutEra {
+    pub years: String,
+    pub release_ids: Vec<u64>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AboutDeepCut {
+    pub title: String,
+    /// The matching track from the request; `None` means search for it
+    pub track_id: Option<u64>,
+    /// The release on the page it's on
+    pub release_id: Option<u64>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct RockskyCredentials {
     pub api_key: String,
@@ -450,6 +540,61 @@ impl From<ClaudeRequest> for sc::claude::Request {
     }
 }
 
+impl From<ArtistAboutRequest> for sc::claude::about::Request {
+    fn from(r: ArtistAboutRequest) -> Self {
+        use sc::claude::about::{ArtistTrack, Release};
+        Self {
+            name: r.name,
+            profile_url: r.profile_url,
+            followers: r.followers,
+            track_count: r.track_count,
+            releases: r
+                .releases
+                .into_iter()
+                .map(|r| Release { id: r.id, title: r.title, kind: r.kind, year: r.year, track_count: r.track_count })
+                .collect(),
+            tracks: r.tracks.into_iter().map(|t| ArtistTrack { id: t.id, title: t.title, plays: t.plays }).collect(),
+            liked_tracks: r.liked_tracks,
+            other_likes: r.other_likes,
+        }
+    }
+}
+
+impl From<sc::claude::about::Familiarity> for ArtistFamiliarity {
+    fn from(familiarity: sc::claude::about::Familiarity) -> Self {
+        use sc::claude::about::Familiarity;
+        match familiarity {
+            Familiarity::WellKnown => Self::WellKnown,
+            Familiarity::SomewhatKnown => Self::SomewhatKnown,
+            Familiarity::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<sc::claude::about::About> for ArtistAbout {
+    fn from(a: sc::claude::about::About) -> Self {
+        Self {
+            familiarity: a.familiarity.into(),
+            identity_note: a.identity_note,
+            bio: a.bio,
+            start_with: a.start_with.map(|s| AboutStartWith { release_id: s.release_id, reason: s.reason }),
+            eras: a
+                .eras
+                .into_iter()
+                .map(|e| AboutEra { years: e.years, release_ids: e.release_ids, summary: e.summary })
+                .collect(),
+            for_you: a.for_you,
+            deep_cuts: a
+                .deep_cuts
+                .into_iter()
+                .map(|c| AboutDeepCut { title: c.title, track_id: c.track_id, release_id: c.release_id, reason: c.reason })
+                .collect(),
+            scene: a.scene,
+            stories: a.stories,
+        }
+    }
+}
+
 impl From<RockskyCredentials> for sc::playback::RockskyCredentials {
     fn from(c: RockskyCredentials) -> Self {
         Self { api_key: c.api_key, shared_secret: c.shared_secret, session_key: c.session_key }
@@ -611,6 +756,12 @@ impl SoundCloudClient {
             .await
     }
 
+    /// A user's most played tracks, as on the "Popular tracks" list of their profile.
+    pub async fn user_top_tracks(&self, user_id: u64) -> Result<Vec<Track>, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move { Ok(into_vec(client.get_user_top_tracks(user_id).await?)) }).await
+    }
+
     /// Full details for these track IDs (order not guaranteed).
     pub async fn tracks(&self, ids: Vec<u64>) -> Result<Vec<Track>, CoreError> {
         let client = self.inner.clone();
@@ -660,6 +811,16 @@ impl SoundCloudClient {
         on_runtime(async move { Ok(sc::matching::find_track(&client, &artist, &title).await?.map(Into::into)) }).await
     }
 
+    /// The track called `title` in an album or playlist, skipping remixes and the like.
+    /// `None` when none matches well.
+    pub async fn find_track_in_collection(&self, playlist_id: u64, title: String) -> Result<Option<Track>, CoreError> {
+        let client = self.inner.clone();
+        on_runtime(async move {
+            Ok(sc::matching::find_track_in_collection(&client, playlist_id, &title).await?.map(Into::into))
+        })
+        .await
+    }
+
     /// The album, EP or single `title` by `artist`. `None` when nothing matches well.
     pub async fn find_album(&self, artist: String, title: String) -> Result<Option<Album>, CoreError> {
         let client = self.inner.clone();
@@ -702,23 +863,62 @@ impl ClaudeQuestion {
     /// [`cancel`](Self::cancel) is called.
     pub async fn answer(&self) -> Result<Vec<Recommendation>, CoreError> {
         let request = self.request.clone();
-        let mut cancelled = self.cancelled.subscribe();
-        on_runtime(async move {
-            tokio::select! {
-                // Check for cancellation first, so a cancelled question never starts `claude`
-                biased;
-                _ = cancelled.wait_for(|cancelled| *cancelled) => Err(CoreError::Cancelled),
-                // Dropping this future kills the `claude` process
-                result = sc::claude::recommend(&request) => Ok(into_vec(result?)),
-            }
-        })
-        .await
+        until_cancelled(&self.cancelled, async move { Ok(into_vec(sc::claude::recommend(&request).await?)) }).await
     }
 
     /// Stop the question, now or as soon as it's asked.
     pub fn cancel(&self) {
         self.cancelled.send_replace(true);
     }
+}
+
+/// One request for what Claude can tell the listener about an artist, answered by running
+/// `claude -p`.
+///
+/// Swift task cancellation doesn't reach Rust, so call [`ArtistAboutQuestion::cancel`] to
+/// stop a question: it ends the `claude` process.
+#[derive(uniffi::Object)]
+pub struct ArtistAboutQuestion {
+    request: sc::claude::about::Request,
+    cancelled: watch::Sender<bool>,
+}
+
+#[uniffi::export]
+impl ArtistAboutQuestion {
+    #[uniffi::constructor]
+    pub fn new(request: ArtistAboutRequest) -> Arc<Self> {
+        Arc::new(Self { request: request.into(), cancelled: watch::Sender::new(false) })
+    }
+
+    /// Ask Claude, which usually takes 20 to 30 seconds. Throws `Cancelled` once
+    /// [`cancel`](Self::cancel) is called.
+    pub async fn answer(&self) -> Result<ArtistAbout, CoreError> {
+        let request = self.request.clone();
+        until_cancelled(&self.cancelled, async move { Ok(sc::claude::about::describe(&request).await?.into()) }).await
+    }
+
+    /// Stop the question, now or as soon as it's asked.
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
+}
+
+/// Run `future` on the shared runtime until it finishes or `cancelled` is set. Cancelling
+/// drops it, which kills any `claude` process it started.
+async fn until_cancelled<T: Send + 'static>(
+    cancelled: &watch::Sender<bool>,
+    future: impl Future<Output = Result<T, CoreError>> + Send + 'static,
+) -> Result<T, CoreError> {
+    let mut cancelled = cancelled.subscribe();
+    on_runtime(async move {
+        tokio::select! {
+            // Check for cancellation first, so a cancelled question never starts `claude`
+            biased;
+            _ = cancelled.wait_for(|cancelled| *cancelled) => Err(CoreError::Cancelled),
+            result = future => result,
+        }
+    })
+    .await
 }
 
 // === Rocksky ===

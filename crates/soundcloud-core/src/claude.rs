@@ -4,9 +4,13 @@
 //!
 //! The CLI runs headless with the user's own Claude Code sign-in, no tools, and a JSON
 //! schema for the answer. Recommendations are names, not SoundCloud IDs:
-//! [`crate::matching`] finds each one on SoundCloud.
+//! [`crate::matching`] finds each one on SoundCloud. [`about`] asks about one artist
+//! instead, for their page.
+
+pub mod about;
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -179,8 +183,25 @@ fn is_executable(path: &Path) -> bool {
 ///
 /// Dropping the future kills the `claude` process.
 pub async fn recommend(request: &Request) -> Result<Vec<Recommendation>, ClaudeError> {
-    let cli = find_cli().ok_or(ClaudeError::NotInstalled)?;
+    #[derive(Deserialize)]
+    struct Answer {
+        recommendations: Vec<Recommendation>,
+    }
+
     let kind = request.ask.kind();
+    let answer: Answer = ask(SYSTEM_PROMPT, &schema(kind), &prompt(request)).await?;
+    Ok(usable_recommendations(answer.recommendations, kind))
+}
+
+/// Run `claude -p` with no tools, and read its answer, which `schema` describes.
+///
+/// Dropping the future kills the `claude` process.
+async fn ask<T: DeserializeOwned>(
+    system_prompt: &str,
+    schema: &serde_json::Value,
+    prompt: &str,
+) -> Result<T, ClaudeError> {
+    let cli = find_cli().ok_or(ClaudeError::NotInstalled)?;
 
     // Let the CLI find whatever it was installed with, even from a Finder-launched app
     let mut path = cli.parent().map(Path::to_path_buf).into_iter().collect::<Vec<_>>();
@@ -195,8 +216,8 @@ pub async fn recommend(request: &Request) -> Result<Vec<Recommendation>, ClaudeE
         // Recalling music needs knowledge more than reasoning: low effort answers in about
         // 10 seconds rather than 35, with picks as good
         .args(["--effort", "low"])
-        .args(["--system-prompt", SYSTEM_PROMPT])
-        .args(["--json-schema", &schema(kind).to_string()])
+        .args(["--system-prompt", system_prompt])
+        .args(["--json-schema", &schema.to_string()])
         // Somewhere without a CLAUDE.md, so a project's instructions don't leak in
         .current_dir(std::env::temp_dir())
         .env("PATH", path)
@@ -211,7 +232,7 @@ pub async fn recommend(request: &Request) -> Result<Vec<Recommendation>, ClaudeE
 
     // The prompt goes in on stdin: it can be long, and stays out of `ps`
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(prompt(request).as_bytes()).await?;
+        stdin.write_all(prompt.as_bytes()).await?;
     }
 
     let output = tokio::time::timeout(TIMEOUT, child.wait_with_output())
@@ -219,7 +240,7 @@ pub async fn recommend(request: &Request) -> Result<Vec<Recommendation>, ClaudeE
         .map_err(|_| ClaudeError::TimedOut)??;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    match parse_output(&stdout, kind) {
+    match parse_output(&stdout) {
         Err(ClaudeError::BadAnswer(_)) if !output.status.success() => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let message = last_line(&stderr).or_else(|| last_line(&stdout));
@@ -310,8 +331,8 @@ fn schema(kind: Option<Kind>) -> serde_json::Value {
     })
 }
 
-/// Read the CLI's `--output-format json` result.
-fn parse_output(stdout: &str, kind: Option<Kind>) -> Result<Vec<Recommendation>, ClaudeError> {
+/// Read the CLI's `--output-format json` result: the answer, in the shape the schema gave.
+fn parse_output<T: DeserializeOwned>(stdout: &str) -> Result<T, ClaudeError> {
     #[derive(Deserialize)]
     struct CliResult {
         #[serde(default)]
@@ -319,11 +340,6 @@ fn parse_output(stdout: &str, kind: Option<Kind>) -> Result<Vec<Recommendation>,
         subtype: Option<String>,
         result: Option<String>,
         structured_output: Option<serde_json::Value>,
-    }
-
-    #[derive(Deserialize)]
-    struct Answer {
-        recommendations: Vec<Recommendation>,
     }
 
     let output: CliResult =
@@ -336,15 +352,17 @@ fn parse_output(stdout: &str, kind: Option<Kind>) -> Result<Vec<Recommendation>,
         return Err(ClaudeError::Failed(message.to_string()));
     }
 
-    let answer: Answer = match (output.structured_output, output.result) {
+    match (output.structured_output, output.result) {
         (Some(value), _) => serde_json::from_value(value),
         (None, Some(text)) => serde_json::from_str(&text),
         (None, None) => return Err(ClaudeError::BadAnswer("the answer was empty".to_string())),
     }
-    .map_err(|e| ClaudeError::BadAnswer(e.to_string()))?;
+    .map_err(|e| ClaudeError::BadAnswer(e.to_string()))
+}
 
-    Ok(answer
-        .recommendations
+/// Tidy the recommendations, and drop those that can't be looked for or weren't asked for.
+fn usable_recommendations(recommendations: Vec<Recommendation>, kind: Option<Kind>) -> Vec<Recommendation> {
+    recommendations
         .into_iter()
         .filter_map(|mut rec| {
             rec.artist = rec.artist.trim().to_string();
@@ -362,7 +380,7 @@ fn parse_output(stdout: &str, kind: Option<Kind>) -> Result<Vec<Recommendation>,
                 && kind.is_none_or(|kind| kind == rec.kind);
             usable.then_some(rec)
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -371,6 +389,16 @@ mod tests {
 
     fn request(ask: Ask) -> Request {
         Request { ask, modifier: None, likes: vec![] }
+    }
+
+    /// The recommendations in the CLI's output, as [`recommend`] reads them
+    fn parse_recommendations(stdout: &str, kind: Option<Kind>) -> Result<Vec<Recommendation>, ClaudeError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            recommendations: Vec<Recommendation>,
+        }
+        let answer: Answer = parse_output(stdout)?;
+        Ok(usable_recommendations(answer.recommendations, kind))
     }
 
     #[test]
@@ -434,7 +462,7 @@ mod tests {
                 {"kind":"album","artist":"Nobody","reason":"No title, so unusable."},
                 {"kind":"artist","artist":"  ","reason":"No name."}
             ]}}"#;
-        let recs = parse_output(stdout, None).unwrap();
+        let recs = parse_recommendations(stdout, None).unwrap();
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0], Recommendation {
             kind: Kind::Artist,
@@ -455,7 +483,7 @@ mod tests {
         let stdout = r#"{"subtype":"success","structured_output":{"recommendations":[
             {"kind":"artist","artist":"Polaris","reason":"r"},
             {"kind":"track","artist":"Wage War","title":"Manic","reason":"r"}]}}"#;
-        let recs = parse_output(stdout, Some(Kind::Track)).unwrap();
+        let recs = parse_recommendations(stdout, Some(Kind::Track)).unwrap();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].artist, "Wage War");
     }
@@ -463,22 +491,22 @@ mod tests {
     #[test]
     fn falls_back_to_result_text() {
         let stdout = r#"{"subtype":"success","result":"{\"recommendations\":[{\"kind\":\"artist\",\"artist\":\"Polaris\",\"reason\":\"r\"}]}"}"#;
-        assert_eq!(parse_output(stdout, None).unwrap().len(), 1);
+        assert_eq!(parse_recommendations(stdout, None).unwrap().len(), 1);
     }
 
     #[test]
     fn reports_cli_errors() {
         let stdout = r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}"#;
-        let error = parse_output(stdout, None).unwrap_err();
+        let error = parse_recommendations(stdout, None).unwrap_err();
         assert!(matches!(&error, ClaudeError::Failed(m) if m == "Not logged in · Please run /login"), "{error}");
 
         let stdout = r#"{"subtype":"error_max_turns","is_error":false}"#;
-        assert!(matches!(parse_output(stdout, None), Err(ClaudeError::Failed(m)) if m == "error_max_turns"));
+        assert!(matches!(parse_recommendations(stdout, None), Err(ClaudeError::Failed(m)) if m == "error_max_turns"));
     }
 
     #[test]
     fn rejects_output_that_is_not_json() {
-        assert!(matches!(parse_output("Error: something broke", None), Err(ClaudeError::BadAnswer(_))));
+        assert!(matches!(parse_recommendations("Error: something broke", None), Err(ClaudeError::BadAnswer(_))));
     }
 
     /// Asks the real CLI, which needs Claude Code installed and signed in:

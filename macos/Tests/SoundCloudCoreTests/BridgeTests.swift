@@ -161,6 +161,23 @@ private final class RecordingSessionObserver: SessionObserver, @unchecked Sendab
     }
 }
 
+@Test func cancelledArtistAboutQuestionThrowsWithoutAskingClaude() async {
+    let question = ArtistAboutQuestion(request: ArtistAboutRequest(
+        name: "Beartooth",
+        profileUrl: nil,
+        followers: 0,
+        trackCount: 0,
+        releases: [AboutRelease(id: 1, title: "Disease", kind: "album", year: 2018, trackCount: 12)],
+        tracks: [],
+        likedTracks: [],
+        otherLikes: []
+    ))
+    question.cancel()
+    await #expect(throws: CoreError.Cancelled) {
+        _ = try await question.answer()
+    }
+}
+
 /// Runs the real `claude` CLI, so it only runs when CLAUDE_TESTS is set.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["CLAUDE_TESTS"] != nil))
 func claudeRecommendsArtists() async throws {

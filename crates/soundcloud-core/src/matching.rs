@@ -38,6 +38,28 @@ pub async fn find_artist(client: &SoundCloudClient, name: &str) -> Result<Option
     Ok(best_artist(&users, name).cloned())
 }
 
+/// The track called `title` in an album or playlist, or `None` when none matches well.
+/// Album tracks often don't come up in search.
+pub async fn find_track_in_collection(
+    client: &SoundCloudClient,
+    playlist_id: u64,
+    title: &str,
+) -> Result<Option<Track>, ApiError> {
+    let tracks = client.get_playlist_tracks(playlist_id).await?;
+    Ok(best_titled_track(&tracks, title).cloned())
+}
+
+/// The track called `title` among tracks already known to be by the right artist, such
+/// as an album's; the most played wins a tie.
+#[must_use]
+pub fn best_titled_track<'a>(tracks: &'a [Track], title: &str) -> Option<&'a Track> {
+    tracks
+        .iter()
+        .filter_map(|t| Some(((title_score(&t.title, title)?, t.playback_count), t)))
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, t)| t)
+}
+
 /// The best match among search results; the most played wins a tie.
 #[must_use]
 pub fn best_track<'a>(tracks: &'a [Track], artist: &str, title: &str) -> Option<&'a Track> {
@@ -89,6 +111,16 @@ pub fn best_artist<'a>(users: &'a [User], name: &str) -> Option<&'a User> {
 /// by `artist`: 4 for the same title, 2 when it contains the title, one less for a live
 /// or acoustic take, and `None` for no match.
 fn release_score(candidate: &str, uploader: &str, artist: &str, title: &str) -> Option<u8> {
+    if !credits(artist, uploader, &words(candidate)) {
+        return None;
+    }
+    title_score(candidate, title)
+}
+
+/// How well a track or album called `candidate` matches `title`, whoever it's by: scored
+/// as in [`release_score`]. For titles already known to be the artist's, such as their
+/// own uploads.
+pub(crate) fn title_score(candidate: &str, title: &str) -> Option<u8> {
     let wanted = words(&strip_brackets(title));
     if wanted.is_empty() {
         return None;
@@ -98,9 +130,6 @@ fn release_score(candidate: &str, uploader: &str, artist: &str, title: &str) -> 
     let wanted_words = words(title);
     let unasked = |word: &&str| contains_words(&candidate_words, word) && !contains_words(&wanted_words, word);
     if VARIANTS.iter().any(unasked) {
-        return None;
-    }
-    if !credits(artist, uploader, &candidate_words) {
         return None;
     }
 
@@ -220,6 +249,19 @@ mod tests {
             track(2, "Beartooth - I Made It [Official Audio]", "Red Bull Records", 50),
         ];
         assert_eq!(best_track(&tracks, "Beartooth", "I Made It").map(|t| t.id), Some(2));
+    }
+
+    #[test]
+    fn finds_an_album_track_by_title_alone() {
+        // An album's tracks are the artist's, whoever uploaded them
+        let tracks = [
+            track(1, "Phantom Pain", "Red Bull Records", 900),
+            track(2, "Fed Up (Live)", "Red Bull Records", 5_000),
+            track(3, "Fed Up", "Red Bull Records", 400),
+            track(4, "Fed Up (Remix)", "Red Bull Records", 9_000),
+        ];
+        assert_eq!(best_titled_track(&tracks, "Fed Up").map(|t| t.id), Some(3));
+        assert_eq!(best_titled_track(&tracks, "Not On It").map(|t| t.id), None);
     }
 
     #[test]
