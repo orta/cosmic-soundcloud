@@ -15,6 +15,12 @@ extension Track {
 
 extension User: Identifiable {}
 extension Album: Identifiable {}
+
+extension TrackUser {
+    init(_ user: User) {
+        self.init(id: user.id, username: user.username, avatarUrl: user.avatarUrl)
+    }
+}
 extension Playlist: Identifiable {}
 
 enum Format {

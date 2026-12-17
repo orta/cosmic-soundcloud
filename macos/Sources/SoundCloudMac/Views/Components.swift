@@ -195,6 +195,8 @@ struct LikeButton: View {
 /// An artist's name that opens their page, underlined on hover.
 struct ArtistLink: View {
     let user: TrackUser
+    /// Shown instead of the account's name, such as the name Claude gave the artist
+    var name: String?
     @Environment(AppModel.self) private var app
     @State private var isHovering = false
 
@@ -202,7 +204,7 @@ struct ArtistLink: View {
         Button {
             app.showArtist(user)
         } label: {
-            Text(user.username)
+            Text(name ?? user.username)
                 .underline(isHovering)
                 .lineLimit(1)
         }

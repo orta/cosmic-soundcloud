@@ -286,7 +286,11 @@ private struct PickRow: View {
                     KindBadge(kind: rec.kind)
                 }
                 if rec.kind != .artist {
-                    Text(rec.artist).foregroundStyle(.secondary)
+                    if let account = pick.artistAccount {
+                        ArtistLink(user: TrackUser(account), name: rec.artist)
+                    } else {
+                        Text(rec.artist).foregroundStyle(.secondary)
+                    }
                 }
                 Text(rec.reason)
                     .font(.callout)
@@ -431,6 +435,11 @@ private struct PickRow: View {
             Divider()
         case .searching, .notFound, .failed:
             EmptyView()
+        }
+
+        if rec.kind != .artist, let account = pick.artistAccount {
+            Button("Go to \(rec.artist)") { app.showArtist(account) }
+            Divider()
         }
 
         Button("More Like This") { app.askClaude(ClaudeMode(rec.kind), about: pick.seed) }

@@ -262,7 +262,8 @@ fn non_blank(text: Option<&str>) -> Option<&str> {
 fn prompt(request: &Request) -> String {
     let mut prompt = match &request.ask {
         Ask::Freeform(text) => format!(
-            "{}\n\nRecommend {COUNT} things to listen to for this. Mix songs, albums and artists as suits it.",
+            "{}\n\nRecommend {COUNT} things to listen to for this. Recommend albums where you can, and \
+             songs or artists only where they suit it better.",
             text.trim()
         ),
         Ask::Track(seed) => format!("Recommend {COUNT} songs like the song \"{}\".", seed.trim()),
@@ -418,6 +419,8 @@ mod tests {
         req.modifier = Some("   ".into());
         let prompt = prompt(&req);
         assert!(prompt.starts_with("music for a rainy day\n\nRecommend 8 things"));
+        // Free-form answers lean towards albums
+        assert!(prompt.contains("Recommend albums where you can, and songs or artists only where"));
         assert!(!prompt.contains("Twist"));
         assert!(!prompt.contains("liked"));
     }

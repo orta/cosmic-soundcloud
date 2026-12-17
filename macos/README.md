@@ -63,9 +63,10 @@ Rocksky needs an API key and shared secret, which you create at [rocksky.app/api
 
 The Claude page (⌘5) asks [Claude Code](https://claude.com/claude-code) for recommendations by running `claude -p` with your own Claude sign-in, so Claude Code needs to be installed and signed in. Then each recommendation is found on SoundCloud so you can play it.
 
-- **Anything** takes a free-form request, and Claude mixes songs, albums and artists.
+- **Anything** takes a free-form request. Claude recommends albums where it can, and songs or artists where they suit the request better.
 - **Similar Songs**, **Similar Albums** and **Similar Artists** take a song, album or artist and recommend more like it. These are also in track context menus (Ask Claude), on artist pages and in album context menus.
 - Each recommended artist comes with a fan-favourite album to start with, which you can play straight from the list.
+- The artist's name on a song or album goes to their page in the app, once their SoundCloud account is found.
 - A **twist** steers the picks, for example "someone modern" or "lesser known".
 - **Consider my likes** sends your most recently liked tracks along, so Claude can match your taste and skip what you know.
 

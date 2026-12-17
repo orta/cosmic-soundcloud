@@ -88,11 +88,20 @@ final class ClaudePick: Identifiable {
         case notFound
     }
 
+    /// The SoundCloud account of a song's or album's artist
+    enum AccountMatch {
+        case searching
+        case found(User)
+        case notFound
+    }
+
     let id = UUID()
     let recommendation: Recommendation
     private(set) var match: Match = .searching
     /// `nil` unless Claude named an album to start with
     private(set) var starter: StarterMatch?
+    /// `nil` for an artist, who is the match itself
+    private(set) var account: AccountMatch?
     @ObservationIgnored private let client: SoundCloudClient
 
     init(_ recommendation: Recommendation, client: SoundCloudClient) {
@@ -113,6 +122,13 @@ final class ClaudePick: Identifiable {
         if case let .track(track) = match { track } else { nil }
     }
 
+    /// The artist's SoundCloud account, once found
+    var artistAccount: User? {
+        if case let .artist(user) = match { return user }
+        if case let .found(user) = account { return user }
+        return nil
+    }
+
     /// soundcloud.com's own search, for when the app couldn't find a good match
     var searchURL: URL? {
         let section = switch recommendation.kind {
@@ -125,11 +141,23 @@ final class ClaudePick: Identifiable {
         return components?.url
     }
 
-    /// Find the recommendation, and any album to start with, on SoundCloud.
+    /// Find the recommendation, its artist's account and any album to start with, on SoundCloud.
     func find() async {
         async let starter: Void = findStarterAlbum()
+        async let account: Void = findAccount()
         await findMatch()
         await starter
+        await account
+    }
+
+    /// Search for the artist rather than use the upload's account, which is often a
+    /// label's or a fan's
+    private func findAccount() async {
+        guard recommendation.kind != .artist else { return }
+        account = .searching
+        // Without an account the name just isn't a link, so errors count as not found
+        let user = try? await client.findArtist(name: recommendation.artist)
+        account = user.map(AccountMatch.found) ?? .notFound
     }
 
     private func findStarterAlbum() async {
