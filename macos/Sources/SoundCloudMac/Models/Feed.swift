@@ -43,6 +43,18 @@ final class Feed<Item: Sendable> {
         await load(from: nextHref)
     }
 
+    /// Put an item at the top after a change made here, such as liking a track. Does
+    /// nothing before the first page has loaded, since that page will bring it.
+    func prepend(_ item: Item) {
+        guard hasLoaded else { return }
+        items.insert(item, at: 0)
+    }
+
+    /// Take items out after a change made here, such as unliking a track.
+    func removeAll(where shouldRemove: (Item) -> Bool) {
+        items.removeAll(where: shouldRemove)
+    }
+
     func reload() async {
         guard !isLoading else { return }
         items = []

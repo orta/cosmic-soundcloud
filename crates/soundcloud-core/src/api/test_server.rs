@@ -6,13 +6,26 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+type Received = Arc<Mutex<Vec<String>>>;
+
 /// Answers one request per response (status and JSON body), in order, then stops
 /// listening. Returns its base URL and the body of each request it received.
-pub(crate) async fn serve(responses: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
+pub(crate) async fn serve(responses: Vec<(u16, String)>) -> (String, Received) {
+    let (base_url, _, bodies) = listen(responses).await;
+    (base_url, bodies)
+}
+
+/// Like `serve`, but returns the first line of each request, such as `PUT /path?query HTTP/1.1`
+pub(crate) async fn serve_requests(responses: Vec<(u16, String)>) -> (String, Received) {
+    let (base_url, lines, _) = listen(responses).await;
+    (base_url, lines)
+}
+
+async fn listen(responses: Vec<(u16, String)>) -> (String, Received, Received) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let bodies = Arc::new(Mutex::new(Vec::new()));
-    let received = bodies.clone();
+    let (lines, bodies) = (Received::default(), Received::default());
+    let (first_lines, received) = (lines.clone(), bodies.clone());
     tokio::spawn(async move {
         for (status, body) in responses {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -25,6 +38,8 @@ pub(crate) async fn serve(responses: Vec<(u16, String)>) -> (String, Arc<Mutex<V
                     break body;
                 }
             };
+            let text = String::from_utf8_lossy(&request);
+            first_lines.lock().unwrap().push(text.lines().next().unwrap_or_default().to_string());
             received.lock().unwrap().push(request_body);
             let response = format!(
                 "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -33,7 +48,7 @@ pub(crate) async fn serve(responses: Vec<(u16, String)>) -> (String, Arc<Mutex<V
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
-    (base_url, bodies)
+    (base_url, lines, bodies)
 }
 
 /// The body, once the headers and as much body as they announce have arrived

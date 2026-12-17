@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::fmt;
@@ -192,6 +192,26 @@ impl SoundCloudClient {
         }
     }
 
+    /// Send an api-v2 request that changes something, without a body, and check it worked
+    async fn send(&self, method: Method, endpoint: &str) -> Result<(), ApiError> {
+        let response = self
+            .http
+            .request(method, self.url_with_client_id(endpoint))
+            .header("Authorization", self.auth_header().await?)
+            // As a browser does: some servers turn down a PUT that says nothing of its length
+            .header(reqwest::header::CONTENT_LENGTH, 0)
+            .send()
+            .await?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED => Err(self.rejected()),
+            StatusCode::NOT_FOUND => Err(ApiError::NotFound),
+            _ => {
+                response.error_for_status()?;
+                Ok(())
+            }
+        }
+    }
+
     /// One page of a list: the first from `endpoint`, later ones from the `next_href` the
     /// previous page gave. `endpoint` should ask for `linked_partitioning=1`.
     async fn get_page<T: DeserializeOwned>(
@@ -264,36 +284,15 @@ impl SoundCloudClient {
         Ok((tracks, likes.next_href))
     }
 
-    /// Like a track (add to user's likes)
-    pub async fn like_track(&self, track_id: u64) -> Result<(), ApiError> {
-        let url = self.url_with_client_id(&format!("/me/track_likes/{track_id}"));
-        let response = self
-            .http
-            .put(&url)
-            .header("Authorization", self.auth_header().await?)
-            .send()
-            .await?;
-
-        if response.status() == 401 {
-            return Err(self.rejected());
-        }
-        Ok(())
+    /// Like a track: add it to the likes of `user_id`, the signed-in user. api-v2 has no
+    /// `/me/` path for this, which is how soundcloud.com does it.
+    pub async fn like_track(&self, user_id: u64, track_id: u64) -> Result<(), ApiError> {
+        self.send(Method::PUT, &format!("/users/{user_id}/track_likes/{track_id}")).await
     }
 
-    /// Unlike a track (remove from user's likes)
-    pub async fn unlike_track(&self, track_id: u64) -> Result<(), ApiError> {
-        let url = self.url_with_client_id(&format!("/me/track_likes/{track_id}"));
-        let response = self
-            .http
-            .delete(&url)
-            .header("Authorization", self.auth_header().await?)
-            .send()
-            .await?;
-
-        if response.status() == 401 {
-            return Err(self.rejected());
-        }
-        Ok(())
+    /// Unlike a track: take it out of the likes of `user_id`, the signed-in user.
+    pub async fn unlike_track(&self, user_id: u64, track_id: u64) -> Result<(), ApiError> {
+        self.send(Method::DELETE, &format!("/users/{user_id}/track_likes/{track_id}")).await
     }
 
     /// Get user's listening history
@@ -731,7 +730,7 @@ impl SoundCloudClient {
 mod tests {
     use super::*;
     use crate::api::session::tests::{Recorder, jwt};
-    use crate::api::test_server::serve;
+    use crate::api::test_server::{serve, serve_requests};
 
     async fn client(responses: Vec<(u16, String)>) -> (SoundCloudClient, Arc<Recorder>) {
         let (base_url, _) = serve(responses).await;
@@ -748,6 +747,34 @@ mod tests {
 
         assert!(matches!(client.get_me().await, Err(ApiError::Unauthorized)));
         assert!(matches!(client.get_user_likes(1, None).await, Err(ApiError::Unauthorized)));
+        assert_eq!(recorder.rejections(), 1);
+    }
+
+    #[tokio::test]
+    async fn likes_and_unlikes_through_the_users_track_likes() {
+        let (base_url, requests) = serve_requests(vec![(200, "{}".into()), (200, "{}".into())]).await;
+        let mut client = SoundCloudClient::new(jwt(3600));
+        client.api_base = base_url;
+
+        client.like_track(7, 42).await.unwrap();
+        client.unlike_track(7, 42).await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].starts_with("PUT /users/7/track_likes/42?client_id="), "{}", requests[0]);
+        assert!(requests[1].starts_with("DELETE /users/7/track_likes/42?client_id="), "{}", requests[1]);
+    }
+
+    #[tokio::test]
+    async fn a_like_that_fails_says_so() {
+        let (client, recorder) = client(vec![
+            (404, r#"{"error":"not found"}"#.to_string()),
+            (403, r#"{"error":"forbidden"}"#.to_string()),
+            (401, r#"{"error":"unauthorized"}"#.to_string()),
+        ])
+        .await;
+
+        assert!(matches!(client.like_track(7, 42).await, Err(ApiError::NotFound)));
+        assert!(matches!(client.like_track(7, 42).await, Err(ApiError::Http(_))));
+        assert!(matches!(client.unlike_track(7, 42).await, Err(ApiError::Unauthorized)));
         assert_eq!(recorder.rejections(), 1);
     }
 

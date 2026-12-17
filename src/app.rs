@@ -1026,8 +1026,9 @@ impl cosmic::Application for AppModel {
             }
 
             Message::ToggleLike(track_id) => {
-                if let Some(client) = &self.api_client {
+                if let (Some(client), Some(user)) = (&self.api_client, &self.current_user) {
                     let client = client.clone();
+                    let user_id = user.id;
                     let was_liked = self.liked_track_ids.contains(&track_id);
                     // Optimistic toggle
                     if was_liked {
@@ -1037,9 +1038,9 @@ impl cosmic::Application for AppModel {
                     }
                     return cosmic::task::future(async move {
                         let result = if was_liked {
-                            client.unlike_track(track_id).await
+                            client.unlike_track(user_id, track_id).await
                         } else {
-                            client.like_track(track_id).await
+                            client.like_track(user_id, track_id).await
                         };
                         Message::LikeResult(track_id, !was_liked, result.map_err(|e| e.to_string()))
                     })

@@ -231,7 +231,8 @@ final class AppModel {
 
     /// Like or unlike a track, updating the UI immediately and undoing it if the request fails.
     func toggleLike(_ track: Track) {
-        guard let client else { return }
+        guard let client, let me else { return }
+        let userID = me.id
         let id = track.id
         let wasLiked = likedTrackIDs.contains(id)
         if wasLiked {
@@ -243,9 +244,13 @@ final class AppModel {
         Task {
             do {
                 if wasLiked {
-                    try await client.unlikeTrack(trackId: id)
+                    try await client.unlikeTrack(userId: userID, trackId: id)
+                    likes.removeAll { $0.id == id }
                 } else {
-                    try await client.likeTrack(trackId: id)
+                    try await client.likeTrack(userId: userID, trackId: id)
+                    if !likes.items.contains(where: { $0.id == id }) {
+                        likes.prepend(track)
+                    }
                 }
             } catch {
                 if wasLiked {

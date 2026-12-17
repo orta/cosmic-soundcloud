@@ -699,14 +699,16 @@ impl SoundCloudClient {
             .await
     }
 
-    pub async fn like_track(&self, track_id: u64) -> Result<(), CoreError> {
+    /// Like a track for `user_id`, the signed-in user.
+    pub async fn like_track(&self, user_id: u64, track_id: u64) -> Result<(), CoreError> {
         let client = self.inner.clone();
-        on_runtime(async move { Ok(client.like_track(track_id).await?) }).await
+        on_runtime(async move { Ok(client.like_track(user_id, track_id).await?) }).await
     }
 
-    pub async fn unlike_track(&self, track_id: u64) -> Result<(), CoreError> {
+    /// Unlike a track for `user_id`, the signed-in user.
+    pub async fn unlike_track(&self, user_id: u64, track_id: u64) -> Result<(), CoreError> {
         let client = self.inner.clone();
-        on_runtime(async move { Ok(client.unlike_track(track_id).await?) }).await
+        on_runtime(async move { Ok(client.unlike_track(user_id, track_id).await?) }).await
     }
 
     /// The signed-in user's listening history.
