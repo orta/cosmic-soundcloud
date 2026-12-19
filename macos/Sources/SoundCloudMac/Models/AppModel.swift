@@ -330,6 +330,23 @@ final class AppModel {
         claude.ask(mode, about: seed, client: client, likes: likes.items)
     }
 
+    // MARK: DJ
+
+    /// Start DJ mode from a track, or from the user's likes, and show what it lines up.
+    func startDJ(from start: DjStart) {
+        guard client != nil else { return }
+        claude.checkForCLI()
+        guard claude.cliPath != nil else {
+            alert = AppAlert(
+                title: "The DJ Needs Claude Code",
+                message: "Claude picks the songs through the Claude Code CLI. Install it from claude.com/claude-code, then run “claude” once in Terminal to sign in."
+            )
+            return
+        }
+        player.startDJ(from: start, likes: likes.items)
+        showQueue = true
+    }
+
     // MARK: Playing
 
     /// Fetch every track in an album or playlist and play it from the start.

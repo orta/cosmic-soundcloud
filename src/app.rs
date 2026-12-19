@@ -1250,6 +1250,8 @@ impl cosmic::Application for AppModel {
                     eprintln!("[playback] {message}");
                     self.playback_error = Some(message);
                 }
+                // DJ mode is only in the macOS app so far, so nothing here starts it
+                PlayerEvent::DjChanged(_) => {}
             },
 
             Message::TogglePlayPause => {

@@ -84,6 +84,18 @@ An artist page's **About** tab is Claude telling you about them. The app starts 
 
 Claude can only name releases that are on the page, so each one plays when you click it. It checks that the account is the artist it knows, and says so if it isn't sure. When it doesn't know the artist, it only describes the page.
 
+## DJ Mode
+
+Claude can pick the songs instead, five at a time. Start it with **DJ From Here** on any track, with **DJ From My Likes** on the Likes page, or from the queue's DJ menu. The opening song plays straight away while Claude picks the first five, and the queue panel shows the DJ.
+
+- **Next five** has buttons for where to go: Keep going, Surprise me, and three that Claude suggests to suit the set. Picking takes a few seconds. You can choose another until those songs start. If you don't choose, it keeps going from the fourth song.
+- **Requests:** while the DJ is on, right-click a song, album or artist and choose **Request From DJ**. Each set takes up to two, and the rest wait in line. A requested song always plays, and for an artist or album Claude picks one of their songs. The songs around a request are chosen to fit it, and its feel carries into the set after. Changing what's due picks the next set again a few seconds later.
+- **Shuffle** reorders the songs still to play, within each set.
+- A set has about two songs you like, and the rest are new to you. Requests take the places of songs you like.
+- Claude hears which songs you skipped, finished or took out, and nothing repeats unless you request it.
+
+It also needs Claude Code. If Claude can't answer, similar tracks from SoundCloud fill the set, and the panel says so. Playing something else ends DJ mode. Stopping it leaves the songs in the queue.
+
 ## How It Fits Together
 
 ```text
@@ -124,7 +136,7 @@ SwiftUI views ──► AppModel / PlayerModel (@Observable, main actor)
 - Feed, Likes, History and Following are sidebar items rather than tabs. The placeholder tabs (Playlists, Albums, Stations) aren't there.
 - The volume slider sets the app's volume rather than the system volume.
 - Rocksky credentials live in the keychain instead of a config file.
-- There's a Claude page for recommendations, and an About tab on artist pages. Their logic is in the core (`claude`, `claude::about`, `matching`), so the COSMIC app could add them too.
+- There's a Claude page for recommendations, an About tab on artist pages, and DJ mode. Their logic is in the core (`claude`, `claude::about`, `matching`, `playback::dj`), so the COSMIC app could add them too.
 - The queue can be reordered by dragging.
 - Tracks are scrobbled once they actually start playing, rather than when they're requested.
 

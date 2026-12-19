@@ -1048,6 +1048,136 @@ pub enum PlayerEvent {
     DrmProtected { track_url: String },
     /// The current track couldn't be played; playback has stopped.
     Error { message: String },
+    /// DJ mode started, or something about the session changed; `None` once it's over.
+    /// Its positions are in the queue of the latest queue event.
+    DjChanged { dj: Option<DjState> },
+}
+
+/// Where the DJ's next five songs should go
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum DjDirection {
+    KeepGoing,
+    SurpriseMe,
+    /// One of [`DjState::directions`]
+    Toward { label: String },
+}
+
+impl From<DjDirection> for sc::playback::Direction {
+    fn from(direction: DjDirection) -> Self {
+        match direction {
+            DjDirection::KeepGoing => Self::KeepGoing,
+            DjDirection::SurpriseMe => Self::SurpriseMe,
+            DjDirection::Toward { label } => Self::Toward(label),
+        }
+    }
+}
+
+impl From<sc::playback::Direction> for DjDirection {
+    fn from(direction: sc::playback::Direction) -> Self {
+        use sc::playback::Direction as D;
+        match direction {
+            D::KeepGoing => Self::KeepGoing,
+            D::SurpriseMe => Self::SurpriseMe,
+            D::Toward(label) => Self::Toward { label },
+        }
+    }
+}
+
+/// What to start DJ mode from
+#[derive(Debug, Clone, uniffi::Enum)]
+#[allow(clippy::large_enum_variant, reason = "it's only passed along once")]
+pub enum DjStart {
+    /// Play this track, and follow on from it. If it's already playing, it carries on.
+    Track { track: Track },
+    /// Open with one of the listener's likes
+    Likes,
+}
+
+impl From<DjStart> for sc::playback::DjStart {
+    fn from(start: DjStart) -> Self {
+        match start {
+            DjStart::Track { track } => Self::Track(track.into()),
+            DjStart::Likes => Self::Likes,
+        }
+    }
+}
+
+/// Something to ask the DJ to play
+#[derive(Debug, Clone, uniffi::Enum)]
+#[allow(clippy::large_enum_variant, reason = "there are only ever a few, so boxing tracks isn't worth it")]
+pub enum DjRequestItem {
+    Track { track: Track },
+    /// Any song by the artist
+    Artist { id: u64, name: String },
+    /// Any song on the album
+    Album { id: u64, title: String, artist: String },
+}
+
+impl From<DjRequestItem> for sc::playback::DjRequestItem {
+    fn from(item: DjRequestItem) -> Self {
+        match item {
+            DjRequestItem::Track { track } => Self::Track(track.into()),
+            DjRequestItem::Artist { id, name } => Self::Artist { id, name },
+            DjRequestItem::Album { id, title, artist } => Self::Album { id, title, artist },
+        }
+    }
+}
+
+impl From<sc::playback::DjRequestItem> for DjRequestItem {
+    fn from(item: sc::playback::DjRequestItem) -> Self {
+        use sc::playback::DjRequestItem as I;
+        match item {
+            I::Track(track) => Self::Track { track: track.into() },
+            I::Artist { id, name } => Self::Artist { id, name },
+            I::Album { id, title, artist } => Self::Album { id, title, artist },
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DjRequest {
+    pub id: u64,
+    pub item: DjRequestItem,
+    /// Due in the next set, rather than a later one
+    pub in_next_set: bool,
+}
+
+/// DJ mode, as shown to the user. Positions are in the queue.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DjState {
+    /// Counts up from 1. It's 0 while the opening track plays and the first set is picked.
+    pub set_number: u32,
+    /// Where the set playing starts
+    pub set_start: u32,
+    /// Where the next set starts, once it's been picked
+    pub next_start: Option<u32>,
+    /// Labels Claude gave for where the next set could go
+    pub directions: Vec<String>,
+    /// Where the next set is going, once it's being picked or has been
+    pub next_direction: Option<DjDirection>,
+    /// Claude is picking the next set
+    pub picking: bool,
+    pub requests: Vec<DjRequest>,
+    /// Something the listener should know, such as why a request won't play
+    pub note: Option<String>,
+}
+
+impl From<sc::playback::DjState> for DjState {
+    fn from(s: sc::playback::DjState) -> Self {
+        let requests = s.requests.into_iter();
+        Self {
+            set_number: s.set_number,
+            set_start: to_u32(s.set_start),
+            next_start: s.next_start.map(to_u32),
+            directions: s.directions,
+            next_direction: s.next_direction.map(Into::into),
+            picking: s.picking,
+            requests: requests
+                .map(|r| DjRequest { id: r.id, item: r.item.into(), in_next_set: r.in_next_set })
+                .collect(),
+            note: s.note,
+        }
+    }
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -1070,6 +1200,7 @@ impl From<sc::playback::PlayerEvent> for PlayerEvent {
             E::Position(seconds) => Self::Position { seconds },
             E::DrmProtected { track_url } => Self::DrmProtected { track_url },
             E::Error(message) => Self::Error { message },
+            E::DjChanged(dj) => Self::DjChanged { dj: dj.map(Into::into) },
         }
     }
 }
@@ -1201,7 +1332,7 @@ impl PlaybackController {
         self.inner.set_scrobbler(credentials.map(Into::into));
     }
 
-    /// Replace the queue with `tracks` and play `tracks[index]`.
+    /// Replace the queue with `tracks` and play `tracks[index]`. This ends DJ mode.
     pub fn play_queue(&self, tracks: Vec<Track>, index: u32) {
         self.inner.play_queue(into_vec(tracks), index as usize);
     }
@@ -1278,5 +1409,43 @@ impl PlaybackController {
     /// Move the track at `from` in the queue so it ends up at `to`.
     pub fn move_in_queue(&self, from: u32, to: u32) {
         self.inner.move_in_queue(from as usize, to as usize);
+    }
+
+    /// Start DJ mode: Claude picks the songs, five at a time, some of them from `likes`.
+    /// Until it's stopped, or something else is played, shuffle, repeating the queue and
+    /// autoplay don't apply.
+    pub fn start_dj(&self, start: DjStart, likes: Vec<Track>) {
+        self.inner.start_dj(start.into(), into_vec(likes));
+    }
+
+    /// End DJ mode. What's lined up stays in the queue.
+    pub fn stop_dj(&self) {
+        self.inner.stop_dj();
+    }
+
+    /// Pick the next five songs now, going this way. Until they start playing, another
+    /// direction replaces them.
+    pub fn direct_dj(&self, direction: DjDirection) {
+        self.inner.direct_dj(direction.into());
+    }
+
+    /// Shuffle the songs still to play in DJ mode, within each set.
+    pub fn shuffle_dj_sets(&self) {
+        self.inner.shuffle_dj_sets();
+    }
+
+    /// Ask the DJ for something. It's worked into an upcoming set, and influences the
+    /// songs around it.
+    pub fn request_dj(&self, item: DjRequestItem) {
+        self.inner.request_dj(item.into());
+    }
+
+    pub fn cancel_dj_request(&self, id: u64) {
+        self.inner.cancel_dj_request(id);
+    }
+
+    /// Move a request so it ends up at `to` in the line.
+    pub fn move_dj_request(&self, id: u64, to: u32) {
+        self.inner.move_dj_request(id, to as usize);
     }
 }

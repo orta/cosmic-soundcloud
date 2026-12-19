@@ -16,7 +16,7 @@ struct MainView: View {
                 DetailView()
             }
             .inspector(isPresented: $app.showQueue) {
-                QueueView()
+                UpcomingView()
                     .inspectorColumnWidth(min: 240, ideal: 300, max: 420)
             }
 

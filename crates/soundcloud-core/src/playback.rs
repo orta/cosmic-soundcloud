@@ -6,12 +6,17 @@
 //! [`AudioBackend`] from a queue: it resolves streams, auto-advances when a track finishes,
 //! preloads the next track a quarter of the way through the current one, and scrobbles to
 //! Rocksky once a track actually starts playing. With autoplay on, it keeps going past the
-//! end of the queue with tracks SoundCloud suggests. Front-ends send it commands and render
-//! the [`PlayerEvent`]s it emits.
+//! end of the queue with tracks SoundCloud suggests. In [DJ mode](dj), Claude fills the
+//! queue five songs at a time instead. Front-ends send it commands and render the
+//! [`PlayerEvent`]s it emits.
 //!
 //! The backend is either the built-in [`AudioPlayer`] (rodio) or a platform player speaking
 //! the same `AudioCommand`/`AudioEvent` protocol, such as AVPlayer on macOS, which can also
 //! play FairPlay-protected tracks.
+
+mod dj;
+
+pub use dj::{Direction, DjRequest, DjRequestItem, DjStart, DjState};
 
 use crate::api::{SoundCloudClient, Stream, Track};
 use crate::audio::{AudioCommand, AudioEvent, AudioPlayer, cache};
@@ -252,6 +257,9 @@ pub enum PlayerEvent {
     DrmProtected { track_url: String },
     /// The current track couldn't be played; playback has stopped.
     Error(String),
+    /// DJ mode started, or something about the session changed; `None` once it's over.
+    /// Its positions are in the queue of the latest queue event.
+    DjChanged(Option<DjState>),
 }
 
 /// Credentials for scrobbling to Rocksky.
@@ -301,6 +309,13 @@ enum Command {
     AddToQueue(Vec<Track>),
     RemoveFromQueue(usize),
     MoveInQueue { from: usize, to: usize },
+    StartDj { start: DjStart, likes: Vec<Track> },
+    StopDj,
+    DirectDj(Direction),
+    ShuffleDjSets,
+    RequestDj(DjRequestItem),
+    CancelDjRequest(u64),
+    MoveDjRequest { id: u64, to: usize },
 }
 
 /// Results of work the controller spawned, fed back into its loop.
@@ -313,6 +328,10 @@ enum Internal {
     PreloadResolved { track_id: u64, result: Result<String, String> },
     /// Suggestions to follow the track `after`, the last in the queue when they were asked for
     Suggested { after: u64, result: Result<Vec<Track>, String> },
+    /// DJ mode has its next set, or couldn't pick one
+    DjPicked(dj::PickDone),
+    /// DJ requests changed a moment ago
+    DjRepick,
 }
 
 type EventHandler = Box<dyn Fn(PlayerEvent) + Send + Sync>;
@@ -342,8 +361,18 @@ impl PlaybackController {
         backend: AudioBackend,
         on_event: impl Fn(PlayerEvent) + Send + Sync + 'static,
     ) -> Self {
+        Self::spawn_with_picker(runtime, backend, dj::picker(), on_event)
+    }
+
+    /// [`Self::spawn`], with something else picking the songs in DJ mode
+    fn spawn_with_picker(
+        runtime: &tokio::runtime::Handle,
+        backend: AudioBackend,
+        picker: dj::Picker,
+        on_event: impl Fn(PlayerEvent) + Send + Sync + 'static,
+    ) -> Self {
         let (commands, receiver) = mpsc::unbounded_channel();
-        runtime.spawn(run(receiver, backend, Box::new(on_event)));
+        runtime.spawn(run(receiver, backend, picker, Box::new(on_event)));
         Self { commands }
     }
 
@@ -357,7 +386,7 @@ impl PlaybackController {
         self.send(Command::SetScrobbler(credentials));
     }
 
-    /// Replace the queue and start playing `tracks[index]`.
+    /// Replace the queue and start playing `tracks[index]`. This ends DJ mode.
     pub fn play_queue(&self, tracks: Vec<Track>, index: usize) {
         self.send(Command::PlayQueue { tracks, index });
     }
@@ -436,13 +465,56 @@ impl PlaybackController {
         self.send(Command::MoveInQueue { from, to });
     }
 
+    /// Start DJ mode: Claude picks the songs, five at a time, some of them from `likes`.
+    /// Until it's stopped, or something else is played, shuffle, repeating the queue and
+    /// autoplay don't apply.
+    pub fn start_dj(&self, start: DjStart, likes: Vec<Track>) {
+        self.send(Command::StartDj { start, likes });
+    }
+
+    /// End DJ mode. What's lined up stays in the queue.
+    pub fn stop_dj(&self) {
+        self.send(Command::StopDj);
+    }
+
+    /// Pick the next five songs now, going this way. Until they start playing, another
+    /// direction replaces them.
+    pub fn direct_dj(&self, direction: Direction) {
+        self.send(Command::DirectDj(direction));
+    }
+
+    /// Shuffle the songs still to play in DJ mode, within each set.
+    pub fn shuffle_dj_sets(&self) {
+        self.send(Command::ShuffleDjSets);
+    }
+
+    /// Ask the DJ for something. It's worked into an upcoming set, and influences the
+    /// songs around it.
+    pub fn request_dj(&self, item: DjRequestItem) {
+        self.send(Command::RequestDj(item));
+    }
+
+    pub fn cancel_dj_request(&self, id: u64) {
+        self.send(Command::CancelDjRequest(id));
+    }
+
+    /// Move a request so it ends up at `to` in the line.
+    pub fn move_dj_request(&self, id: u64, to: usize) {
+        self.send(Command::MoveDjRequest { id, to });
+    }
+
     fn send(&self, command: Command) {
         // Only fails if the controller task has gone, and then there is nothing to control.
         let _ = self.commands.send(command);
     }
 }
 
-async fn run(mut commands: mpsc::UnboundedReceiver<Command>, backend: AudioBackend, on_event: EventHandler) {
+async fn run(
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    backend: AudioBackend,
+    picker: dj::Picker,
+    on_event: EventHandler,
+) {
     let AudioBackend { commands: audio, events: mut audio_events, fairplay, preload } = backend;
     let (internal, mut internal_events) = mpsc::unbounded_channel();
     let mut controller = Controller {
@@ -461,7 +533,11 @@ async fn run(mut commands: mpsc::UnboundedReceiver<Command>, backend: AudioBacke
         suggesting_after: None,
         suggestions_pending: false,
         waiting_for_suggestions: false,
+        dj: None,
+        picker,
+        picks_started: 0,
         status: PlaybackStatus::Stopped,
+        position: 0.0,
         volume: 1.0,
         generation: 0,
         starting: false,
@@ -504,9 +580,17 @@ struct Controller {
     suggesting_after: Option<u64>,
     /// Suggestions have been asked for and haven't arrived
     suggestions_pending: bool,
-    /// The queue ran out before the suggestions arrived: play them as soon as they do
+    /// The queue ran out before the suggestions (or the DJ's next set) arrived: play them
+    /// as soon as they do
     waiting_for_suggestions: bool,
+    /// DJ mode, while it's on
+    dj: Option<dj::Dj>,
+    picker: dj::Picker,
+    /// Tells the sets being picked apart, so one that has been replaced is ignored
+    picks_started: u64,
     status: PlaybackStatus,
+    /// Elapsed seconds in the current track
+    position: f32,
     volume: f32,
     /// Bumped whenever a track is started or playback stops, so stream lookups that finish
     /// after the user has moved on are ignored instead of playing the wrong track.
@@ -526,6 +610,7 @@ impl Controller {
                 if tracks.is_empty() {
                     return;
                 }
+                self.forget_dj();
                 self.queue = Queue::new(tracks, index);
                 if self.shuffle {
                     self.queue.shuffle();
@@ -538,7 +623,10 @@ impl Controller {
                 });
                 self.start_current();
             }
-            Command::PlayIndex(index) => self.jump_to(index),
+            Command::PlayIndex(index) => {
+                self.dj_song_left(false);
+                self.jump_to(index);
+            }
             Command::TogglePlayPause => match self.status {
                 PlaybackStatus::Playing => self.send_audio(AudioCommand::Pause).await,
                 PlaybackStatus::Paused => self.send_audio(AudioCommand::Resume).await,
@@ -555,20 +643,29 @@ impl Controller {
                     self.send_audio(AudioCommand::Pause).await;
                 }
             }
-            Command::Next => match self.queue.next_index(self.repeat, false) {
-                Some(index) => self.jump_to(index),
-                // Keep playing until autoplay's suggestions arrive, then skip to them
-                None if self.suggestions_pending => self.waiting_for_suggestions = true,
-                // Skipping past the last track ends playback
-                None => self.stop().await,
-            },
+            Command::Next => {
+                self.dj_song_left(false);
+                match self.queue.next_index(self.repeat_mode(), false) {
+                    Some(index) => self.jump_to(index),
+                    // Keep playing until what's next arrives, then skip to it
+                    None if self.more_is_coming() => self.waiting_for_suggestions = true,
+                    // Skipping past the last track ends playback
+                    None => self.stop().await,
+                }
+            }
             Command::Previous => {
-                if let Some(index) = self.queue.previous_index() {
+                let index = match self.queue.index() {
+                    // Wrapping round would skip ahead to the DJ's next set
+                    Some(0) if self.dj.is_some() => Some(0),
+                    _ => self.queue.previous_index(),
+                };
+                if let Some(index) = index {
                     self.jump_to(index);
                 }
             }
             Command::Reset => {
                 self.stop().await;
+                self.forget_dj();
                 self.queue = Queue::default();
                 self.suggesting_after = None;
                 self.waiting_for_suggestions = false;
@@ -587,6 +684,7 @@ impl Controller {
             Command::Seek(seconds) => {
                 if matches!(self.status, PlaybackStatus::Playing | PlaybackStatus::Paused) {
                     let seconds = seconds.max(0.0);
+                    self.position = seconds;
                     self.send_audio(AudioCommand::Seek(seconds)).await;
                     // Show the new position now, rather than at the engine's next tick
                     self.emit(PlayerEvent::Position(seconds));
@@ -594,6 +692,10 @@ impl Controller {
             }
             Command::SetShuffle(on) => {
                 self.shuffle = on;
+                // The DJ's sets stay in order; this is for the next queue
+                if self.dj.is_some() {
+                    return;
+                }
                 if on {
                     self.queue.shuffle();
                 } else {
@@ -608,7 +710,11 @@ impl Controller {
             Command::PlayNext(tracks) => self.enqueue(tracks, true),
             Command::AddToQueue(tracks) => self.enqueue(tracks, false),
             Command::RemoveFromQueue(index) => {
+                let track = self.queue.get(index).cloned();
                 if self.queue.remove(index) {
+                    if let Some(track) = track {
+                        self.dj_song_removed(track);
+                    }
                     self.queue_updated();
                 }
             }
@@ -617,6 +723,13 @@ impl Controller {
                     self.queue_updated();
                 }
             }
+            Command::StartDj { start, likes } => self.start_dj(start, likes),
+            Command::StopDj => self.stop_dj().await,
+            Command::DirectDj(direction) => self.direct_dj(direction),
+            Command::ShuffleDjSets => self.shuffle_dj_sets(),
+            Command::RequestDj(item) => self.request_dj(item),
+            Command::CancelDjRequest(id) => self.cancel_dj_request(id),
+            Command::MoveDjRequest { id, to } => self.move_dj_request(id, to),
         }
     }
 
@@ -643,13 +756,32 @@ impl Controller {
 
     fn queue_updated(&mut self) {
         self.emit(PlayerEvent::QueueUpdated { tracks: self.queue.tracks().to_vec(), index: self.queue.index() });
-        self.suggest_if_at_end();
+        self.look_ahead();
+    }
+
+    /// Make sure there's something to play once the queue runs out
+    fn look_ahead(&mut self) {
+        if self.dj.is_some() {
+            self.update_dj();
+        } else {
+            self.suggest_if_at_end();
+        }
+    }
+
+    /// Tracks to follow the end of the queue have been asked for and haven't arrived
+    fn more_is_coming(&self) -> bool {
+        self.dj.as_ref().map_or(self.suggestions_pending, dj::Dj::is_picking)
     }
 
     /// With autoplay on, once the last track in the queue is playing, ask SoundCloud what
     /// should follow it.
     fn suggest_if_at_end(&mut self) {
-        if !self.autoplay || self.repeat == RepeatMode::All || !self.queue.at_end() || self.suggestions_pending {
+        if self.dj.is_some()
+            || !self.autoplay
+            || self.repeat == RepeatMode::All
+            || !self.queue.at_end()
+            || self.suggestions_pending
+        {
             return;
         }
         let (Some(track), Some(client)) = (self.queue.current(), self.client.clone()) else { return };
@@ -687,17 +819,23 @@ impl Controller {
                 }
             }
             AudioEvent::Buffering(true) => self.set_status(PlaybackStatus::Buffering),
-            AudioEvent::Finished => match self.queue.next_index(self.repeat, true) {
-                Some(index) => self.jump_to(index),
-                None if self.suggestions_pending => {
-                    self.waiting_for_suggestions = true;
-                    self.set_status(PlaybackStatus::Buffering);
+            AudioEvent::Finished => {
+                // Unless it was skipped, and only played on until there was something to skip to
+                if !self.waiting_for_suggestions {
+                    self.dj_song_left(true);
                 }
-                None => {
-                    self.set_status(PlaybackStatus::Stopped);
-                    self.emit(PlayerEvent::Position(0.0));
+                match self.queue.next_index(self.repeat_mode(), true) {
+                    Some(index) => self.jump_to(index),
+                    None if self.more_is_coming() => {
+                        self.waiting_for_suggestions = true;
+                        self.set_status(PlaybackStatus::Buffering);
+                    }
+                    None => {
+                        self.set_status(PlaybackStatus::Stopped);
+                        self.emit(PlayerEvent::Position(0.0));
+                    }
                 }
-            },
+            }
             AudioEvent::Error(error) => self.fail(error),
             AudioEvent::DrmProtected { drm_type, track_url } => {
                 eprintln!("[playback] DRM-protected content ({drm_type})");
@@ -706,6 +844,7 @@ impl Controller {
                 self.emit(PlayerEvent::DrmProtected { track_url });
             }
             AudioEvent::Position(seconds) => {
+                self.position = seconds;
                 self.emit(PlayerEvent::Position(seconds));
                 self.maybe_preload(seconds);
             }
@@ -752,6 +891,9 @@ impl Controller {
             },
             Internal::Suggested { after, result } => {
                 self.suggestions_pending = false;
+                if self.dj.is_some() {
+                    return;
+                }
                 let waiting = std::mem::take(&mut self.waiting_for_suggestions);
                 // Only if the track they follow is still the last
                 let still_last = self.queue.at_end() && self.queue.current().map(|t| t.id) == Some(after);
@@ -778,11 +920,14 @@ impl Controller {
                     self.suggest_if_at_end();
                 }
             }
+            Internal::DjPicked(done) => self.dj_set_picked(done).await,
+            Internal::DjRepick => self.repick_dj_set(),
         }
     }
 
     fn jump_to(&mut self, index: usize) {
         if self.queue.select(index) {
+            self.waiting_for_suggestions = false;
             self.emit(PlayerEvent::IndexChanged(index));
             self.start_current();
         }
@@ -795,6 +940,7 @@ impl Controller {
         self.starting = true;
         self.scrobbled = false;
         self.preload_triggered = false;
+        self.position = 0.0;
         self.set_status(PlaybackStatus::Buffering);
         self.emit(PlayerEvent::Position(0.0));
 
@@ -802,7 +948,7 @@ impl Controller {
             self.fail("Not signed in to SoundCloud".to_string());
             return;
         };
-        self.suggest_if_at_end();
+        self.look_ahead();
         let generation = self.generation;
         let fairplay = self.fairplay;
         let internal = self.internal.clone();
@@ -843,7 +989,7 @@ impl Controller {
 
         let next = self
             .queue
-            .next_index(self.repeat, true)
+            .next_index(self.repeat_mode(), true)
             .and_then(|index| self.queue.get(index))
             .cloned();
         let (Some(next), Some(client)) = (next, self.client.clone()) else { return };

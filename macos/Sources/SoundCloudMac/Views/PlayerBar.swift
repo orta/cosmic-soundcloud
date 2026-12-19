@@ -121,13 +121,20 @@ struct PlayerBar: View {
     private var trailingControls: some View {
         @Bindable var player = player
         return HStack(spacing: 14) {
-            Button {
-                player.shuffle.toggle()
-            } label: {
-                Image(systemName: "shuffle")
-                    .foregroundStyle(player.shuffle ? Color.soundCloud : Color.secondary)
+            if player.dj != nil {
+                Button(action: player.shuffleDJSets) {
+                    Image(systemName: "shuffle").foregroundStyle(.secondary)
+                }
+                .help("Shuffle what's left of the DJ's set")
+            } else {
+                Button {
+                    player.shuffle.toggle()
+                } label: {
+                    Image(systemName: "shuffle")
+                        .foregroundStyle(player.shuffle ? Color.soundCloud : Color.secondary)
+                }
+                .help(player.shuffle ? "Shuffle is on" : "Shuffle is off")
             }
-            .help(player.shuffle ? "Shuffle is on" : "Shuffle is off")
 
             Button(action: player.cycleRepeatMode) {
                 Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
@@ -159,7 +166,7 @@ struct PlayerBar: View {
     private var repeatHelp: String {
         switch player.repeatMode {
         case .off: "Repeat is off"
-        case .all: "Repeating the queue"
+        case .all: player.dj == nil ? "Repeating the queue" : "The queue repeats once the DJ stops"
         case .one: "Repeating this track"
         }
     }

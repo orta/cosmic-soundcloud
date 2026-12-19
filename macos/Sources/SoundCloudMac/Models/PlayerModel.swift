@@ -20,6 +20,8 @@ final class PlayerModel {
     private(set) var position: Double = 0
     /// Why the current track isn't playing, until another track starts
     private(set) var errorMessage: String?
+    /// DJ mode, while it's on: Claude fills the queue five songs at a time
+    private(set) var dj: DjState?
 
     var volume: Double {
         didSet {
@@ -120,6 +122,34 @@ final class PlayerModel {
         controller.moveInQueue(from: UInt32(source), to: UInt32(target))
     }
 
+    // MARK: DJ
+
+    /// Start DJ mode from a track, or from one of `likes`, some of which go into each set.
+    func startDJ(from start: DjStart, likes: [Track]) {
+        errorMessage = nil
+        controller.startDj(start: start, likes: likes)
+    }
+
+    func stopDJ() { controller.stopDj() }
+
+    /// Pick the next five songs now, going this way.
+    func directDJ(_ direction: DjDirection) { controller.directDj(direction: direction) }
+
+    /// Shuffle the songs still to play, within each set.
+    func shuffleDJSets() { controller.shuffleDjSets() }
+
+    func requestFromDJ(_ item: DjRequestItem) { controller.requestDj(item: item) }
+
+    func cancelDJRequest(_ id: UInt64) { controller.cancelDjRequest(id: id) }
+
+    /// Move a request in the line, as `List.onMove` describes it.
+    func moveDJRequest(from source: Int, to destination: Int) {
+        guard let requests = dj?.requests, requests.indices.contains(source) else { return }
+        let target = destination > source ? destination - 1 : destination
+        guard target != source else { return }
+        controller.moveDjRequest(id: requests[source].id, to: UInt32(target))
+    }
+
     func togglePlayPause() { controller.togglePlayPause() }
 
     /// Jump within the current track.
@@ -184,6 +214,8 @@ final class PlayerModel {
             }
         case let .error(message):
             errorMessage = message
+        case let .djChanged(dj):
+            self.dj = dj
         }
         nowPlaying.update(track: currentTrack, status: status, position: position)
     }

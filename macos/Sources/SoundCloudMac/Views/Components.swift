@@ -242,6 +242,7 @@ struct AlbumMenuItems: View {
         Button("Play") { app.playCollection(id: album.id) }
         Button("Play Next") { app.queueCollection(id: album.id, next: true) }
         Button("Add to Queue") { app.queueCollection(id: album.id, next: false) }
+        DJRequestButton(item: .init(album))
         Divider()
         if showsArtist {
             Button("Go to \(album.user.username)") { app.showArtist(album.user) }
@@ -251,6 +252,30 @@ struct AlbumMenuItems: View {
             Divider()
             Button("Open on SoundCloud") { openOnSoundCloud(permalink) }
         }
+    }
+}
+
+/// One of a few choices, filled in when it's the one chosen.
+struct ChoiceChip: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.callout)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .background(
+                    isSelected ? AnyShapeStyle(Color.soundCloud) : AnyShapeStyle(.quaternary.opacity(0.6)),
+                    in: Capsule()
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

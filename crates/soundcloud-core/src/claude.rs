@@ -5,9 +5,10 @@
 //! The CLI runs headless with the user's own Claude Code sign-in, no tools, and a JSON
 //! schema for the answer. Recommendations are names, not SoundCloud IDs:
 //! [`crate::matching`] finds each one on SoundCloud. [`about`] asks about one artist
-//! instead, for their page.
+//! instead, for their page, and [`dj`] asks for the next set of songs in DJ mode.
 
 pub mod about;
+pub mod dj;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;

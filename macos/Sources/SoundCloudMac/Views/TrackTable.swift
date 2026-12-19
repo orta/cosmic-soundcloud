@@ -153,6 +153,7 @@ struct TrackMenuItems: View {
         Button("Play", action: play)
         Button("Play Next") { app.player.playNext([track]) }
         Button("Add to Queue") { app.player.addToQueue([track]) }
+        DJTrackButtons(track: track)
         Divider()
         Button(app.isLiked(track) ? "Unlike" : "Like") { app.toggleLike(track) }
         Button("Go to \(track.user.username)") { app.showArtist(track.user) }

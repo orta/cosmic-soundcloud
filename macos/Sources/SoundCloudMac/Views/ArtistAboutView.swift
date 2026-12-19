@@ -356,6 +356,7 @@ private struct DeepCutRow: View {
     @ViewBuilder private var menu: some View {
         if let track = pick.track {
             Button("Play") { play(track) }
+            DJTrackButtons(track: track)
             Button(app.isLiked(track) ? "Unlike" : "Like") { app.toggleLike(track) }
             Divider()
             Button("Ask Claude for Similar Songs") { app.askClaude(.songs, about: track.claudeSeed) }

@@ -77,6 +77,17 @@ struct LikesView: View {
             emptyMessage: "Tracks you like on SoundCloud appear here."
         )
         .navigationTitle("Likes")
+        .toolbar {
+            ToolbarItem {
+                Button {
+                    app.startDJ(from: .likes)
+                } label: {
+                    Label("DJ From My Likes", systemImage: "opticaldisc")
+                }
+                .disabled(app.likes.items.isEmpty)
+                .help("Let Claude pick the songs, five at a time, starting from your likes")
+            }
+        }
     }
 }
 
@@ -391,5 +402,9 @@ private struct UserRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button("Go to \(user.username)") { app.showArtist(user) }
+            DJRequestButton(item: .init(user))
+        }
     }
 }

@@ -77,6 +77,15 @@ private struct ArtistHeader: View {
                         }
                         .buttonStyle(.link)
                         .help("Ask Claude for artists like \(model.name)")
+                        if app.player.dj != nil {
+                            Button {
+                                app.player.requestFromDJ(.init(user))
+                            } label: {
+                                Label("Request", systemImage: "opticaldisc")
+                            }
+                            .buttonStyle(.link)
+                            .help("Ask the DJ to play something by \(model.name)")
+                        }
                     }
                 } else if let error = model.errorMessage {
                     Text(error).foregroundStyle(.secondary)

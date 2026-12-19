@@ -117,6 +117,31 @@ private func makeTrack(id: UInt64) -> Track {
     #expect(output.calls.last == "seek 30.0", "calls: \(output.calls)")
 }
 
+@Test func djModeReportsItsStateAndRequests() async {
+    let observer = RecordingObserver()
+    let controller = PlaybackController(observer: observer, output: RecordingOutput())
+
+    // Nobody's signed in, so no set is picked, but the session is there to make requests of
+    controller.startDj(start: .track(track: makeTrack(id: 1)), likes: [makeTrack(id: 2)])
+    controller.requestDj(item: .artist(id: 7, name: "Turnstile"))
+    controller.requestDj(item: .album(id: 8, title: "GLOW ON", artist: "Turnstile"))
+    controller.moveDjRequest(id: 1, to: 0)
+    controller.cancelDjRequest(id: 0)
+    controller.stopDj()
+
+    let stopped = await observer.wait { $0.last == .djChanged(dj: nil) }
+    #expect(stopped, "events: \(observer.events)")
+    let events = observer.events
+    #expect(events.first == .queueChanged(tracks: [makeTrack(id: 1)], index: 0))
+    let states = events.compactMap { if case let .djChanged(dj) = $0 { dj } else { nil } }
+    #expect(states.first == DjState(
+        setNumber: 0, setStart: 0, nextStart: nil, directions: [], nextDirection: nil,
+        picking: false, requests: [], note: nil
+    ))
+    let album = DjRequest(id: 1, item: .album(id: 8, title: "GLOW ON", artist: "Turnstile"), inNextSet: true)
+    #expect(states.last?.requests == [album])
+}
+
 @Test func coreErrorUsesRustMessages() {
     #expect(CoreError.Unauthorized.localizedDescription == "SoundCloud rejected the sign-in. It may have expired.")
     #expect(CoreError.Network(message: "offline").localizedDescription == "Couldn't reach SoundCloud: offline")

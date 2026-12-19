@@ -110,12 +110,23 @@ private struct ControlsMenuItems: View {
 
         Toggle("Shuffle", isOn: $player.shuffle)
             .keyboardShortcut("s", modifiers: [.command, .option])
+            .disabled(player.dj != nil)
         Picker("Repeat", selection: $player.repeatMode) {
             Text("Off").tag(RepeatMode.off)
             Text("All").tag(RepeatMode.all)
             Text("One").tag(RepeatMode.one)
         }
         Toggle("Autoplay Similar Tracks", isOn: $player.autoplay)
+
+        Divider()
+
+        if player.dj == nil {
+            Menu("Start DJ") { StartDJButtons(app: app) }
+                .disabled(app.auth != .signedIn)
+        } else {
+            Button("Shuffle DJ Set", action: player.shuffleDJSets)
+            Button("Stop DJ", action: player.stopDJ)
+        }
 
         Divider()
 

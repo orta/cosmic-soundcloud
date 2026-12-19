@@ -73,7 +73,7 @@ private struct ClaudeForm: View {
                     .onSubmit(ask)
                 FlowLayout(spacing: 6) {
                     ForEach(ClaudeModel.suggestedTwists, id: \.self) { twist in
-                        TwistChip(title: twist, isSelected: model.twist == twist) {
+                        ChoiceChip(title: twist, isSelected: model.twist == twist) {
                             model.twist = model.twist == twist ? "" : twist
                         }
                     }
@@ -152,28 +152,6 @@ private struct ClaudeForm: View {
         case .artists: track.user.username
         case .anything, .albums: nil
         }
-    }
-}
-
-private struct TwistChip: View {
-    let title: String
-    let isSelected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.callout)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .foregroundStyle(isSelected ? Color.white : Color.primary)
-                .background(
-                    isSelected ? AnyShapeStyle(Color.soundCloud) : AnyShapeStyle(.quaternary.opacity(0.6)),
-                    in: Capsule()
-                )
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -422,13 +400,16 @@ private struct PickRow: View {
         switch pick.match {
         case let .track(track):
             Button("Play") { play(track) }
+            DJTrackButtons(track: track)
             Button(app.isLiked(track) ? "Unlike" : "Like") { app.toggleLike(track) }
             Divider()
         case let .album(album):
             Button("Play") { app.playCollection(id: album.id) }
+            DJRequestButton(item: .init(album))
             Divider()
         case let .artist(user):
             Button("View Artist") { app.showArtist(user) }
+            DJRequestButton(item: .init(user))
             if case let .found(album) = pick.starter {
                 Button("Play \(album.title)") { app.playCollection(id: album.id) }
             }

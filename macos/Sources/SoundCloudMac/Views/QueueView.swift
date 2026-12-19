@@ -3,16 +3,40 @@
 import SoundCloudCore
 import SwiftUI
 
-/// The play queue, shown in the inspector. Click a track to jump to it, drag to reorder.
-struct QueueView: View {
+/// What's coming up, shown in the inspector: the DJ's sets while it's on, or the queue.
+struct UpcomingView: View {
+    @Environment(PlayerModel.self) private var player
+
+    var body: some View {
+        if let dj = player.dj {
+            DJView(dj: dj)
+        } else {
+            QueueView()
+        }
+    }
+}
+
+/// The play queue. Click a track to jump to it, drag to reorder.
+private struct QueueView: View {
+    @Environment(AppModel.self) private var app
     @Environment(PlayerModel.self) private var player
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Queue")
-                .font(.headline)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+            HStack {
+                Text("Queue").font(.headline)
+                Spacer()
+                Menu {
+                    StartDJButtons(app: app)
+                } label: {
+                    Label("DJ", systemImage: "opticaldisc")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Let Claude pick the songs, five at a time")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
             Divider()
 
             if player.queue.isEmpty {
@@ -63,7 +87,8 @@ struct QueueView: View {
     }
 }
 
-private struct QueueRow: View {
+struct QueueRow: View {
+    /// Counts from 0 in its list
     let index: Int
     let track: Track
     let isCurrent: Bool
